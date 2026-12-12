@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "version": "1.0.0",
+  "platform": "job51",
+  "search": {
+    "resultContainer": "div.joblist",
+    "resultItem": "div.joblist>div.joblist-item",
+    "fields": {
+      "title": [
+        "[class*='jname text-cut']"
+      ],
+      "company": [
+        "[class*='cname text-cut']"
+      ]
+    },
+    "emptyState": []
+  }
+}

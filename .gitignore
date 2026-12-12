@@ -1,0 +1,14 @@
+# 编译、IDE 和本地运行数据
+.vs/
+**/bin/
+**/obj/
+artifacts/
+*.user
+*.db
+*.db-*
+*_cookie.json
+**/Data/*
+!/Job/Data/city-industry-code.json
+!/Job/Data/*.cs
+.env
+*.log

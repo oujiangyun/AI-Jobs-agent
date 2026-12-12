@@ -1,0 +1,63 @@
+{
+  "schemaVersion": 1,
+  "version": "1.0.0",
+  "platform": "zhilian",
+  "login": {
+    "authenticatedIndicator": ".c-login__top__name"
+  },
+  "search": {
+    "resultContainer": ".job-list-panel",
+    "resultItem": ".job-card",
+    "fallbackResultItem": "a[href*='/jobdetail/'],a[href*='/job_detail/']",
+    "fields": {
+      "title": [
+        ".job-card__title",
+        "[class*=\"job-title\"]",
+        "[class*=\"position-name\"]",
+        "h1",
+        "h2",
+        "h3"
+      ],
+      "company": [
+        "[class*=\"company\"]",
+        ".company-name"
+      ],
+      "salary": [
+        "[class*=\"salary\"]",
+        ".job-salary"
+      ],
+      "location": [
+        "[class*=\"location\"]",
+        "[class*=\"area\"]",
+        "[class*=\"city\"]"
+      ],
+      "link": [
+        "a[href*='/jobdetail/'],a[href*='/job_detail/']"
+      ],
+      "tags": [
+        "[class*=\"tag\"]"
+      ]
+    },
+    "emptyState": [],
+    "fallbackFields": {
+      "title": [
+        "h1",
+        "h2",
+        "h3",
+        "[class*=\"job-title\"]"
+      ],
+      "company": [
+        "[class*=\"company\"] a",
+        "[class*=\"company\"]"
+      ],
+      "salary": [
+        "[class*=\"salary\"]"
+      ],
+      "location": [
+        "[class*=\"location\"]",
+        "[class*=\"area\"]"
+      ]
+    },
+    "sortLatest": "button.jobs-list-sort-placeholder__item:text('最新')"
+  }
+}
