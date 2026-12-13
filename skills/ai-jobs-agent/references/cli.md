@@ -1,0 +1,26 @@
+# Local CLI reference
+
+Call operations through the Skill helper. Each response contains status, data, error and allowedActions. Capabilities from the installed CLI determine which operations are available.
+
+| State | Next action |
+| --- | --- |
+| CLI_NOT_FOUND | Ask for the CLI path or start WPF. Skip drive-wide search. |
+| APP_NOT_RUNNING | Ask the user to start WPF. |
+| browserReady=false | Call browser.window.status and auth.status. If the window is open but cannot be controlled, pause rather than opening a second browser. |
+| hasSavedSession=true and not authenticated | Call auth.login.start to let WPF verify the saved session. |
+| NEEDS_LOGIN or UNKNOWN without a saved session | Call auth.login.start when login is in scope. Wait for the user if WPF asks. |
+| AUTHENTICATED | Search jobs. |
+| WAITING_CONFIRM | Wait for WPF approval and query application.status. |
+| SUBMISSION_UNCERTAIN | Stop further submissions and ask the user to verify the platform record. |
+
+## Search and details
+
+Call jobs.search with sourceId, keyword, mode: summary and maxResults. For Zhilian, location can contain city and district. Let WPF operate the platform picker; check actualLocation. Omit location to use the current area. When fields is present, it controls the returned job summary. Older builds may ignore summary and return full descriptions.
+
+A jobId is stable. A resultRef is only valid on the same live results page until the next search. Resolve only shortlisted resultRef values through jobs.detail and use the returned jobId for applications. A resultRef cannot authorize an application.
+
+By default, the calling AI screens the job with the resume information authorized by the user. When the user requests WPF matching, call `jobs.match` with `arguments: { jobId }` after a full search result or `jobs.detail` has saved the job description. This optional request uses the resume profile and model configured in WPF. A successful reply contains `data.status` (`Matched`, `NeedsReview`, or `NotMatched`) and `data.reason`. Missing profile, missing description, and model failures are operation errors. The caller records any later decision through `application.decide`.
+
+## Submit and read the receipt
+
+Call application.decide, then application.prepare with a verified jobId. Use application.status with applicationId or jobId to check local state. Submit only a WPF-approved application or one covered by the explicit temporary WPF grant. If the submission is already confirmed, ALREADY_SUBMITTED can carry the previous receipt and duplicate: true. Check state and evidence after submission.
