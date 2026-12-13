@@ -1,12 +1,12 @@
-param(
-    [Parameter(Mandatory)][string]$CliPath,
+﻿param(
+    [string]$CliPath,
     [Parameter(Mandatory)][string]$Operation,
     [hashtable]$Arguments = @{},
     [string]$SessionId
 )
 
 $ErrorActionPreference = 'Stop'
-$cli = (Resolve-Path -LiteralPath $CliPath).ProviderPath
+$cli = & (Join-Path $PSScriptRoot 'find-jobs-cli.ps1') -CliPath $CliPath
 $request = @{
     schemaVersion = '1.0'
     requestId = [guid]::NewGuid().ToString('N')

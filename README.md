@@ -19,6 +19,8 @@ powershell -NoProfile -File .\playwright.ps1 install chromium
 Pop-Location
 ```
 
+首次给豆包或 WorkBuddy 使用时，先启动 WPF，并把完整 Skill 文件夹交给 Agent。Skill 可从运行中的 WPF 定位同一源码目录的 CLI。若采用自定义安装目录，可为当前用户设置 `AI_JOBS_AGENT_CLI`，值为 `resume-cli.cmd` 的完整路径。
+
 另开 PowerShell 检查 CLI 是否连到 WPF。
 
 ```powershell

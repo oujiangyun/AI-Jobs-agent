@@ -5,12 +5,14 @@ description: Use the AI-Jobs-agent Windows CLI to check WPF or recruitment login
 
 # AI Jobs Agent
 
-Requires the user's Windows account, a local WPF instance, and access to the built `resume-cli.cmd`. Find its path in the checkout or ask when the program cannot be located. Run `capabilities` and `app status` first. The capabilities response is authoritative for supported operations and platforms.
+Requires the user's Windows account, a local WPF instance, and a built `resume-cli.cmd`. First run the bounded discovery script. It checks an explicit path, `AI_JOBS_AGENT_CLI`, the running WPF executable, and nearby checkout folders. Never scan drives or recurse through the user's directories. If it returns `CLI_NOT_FOUND`, ask the user to open WPF or provide the path to `resume-cli.cmd`. Run `capabilities` and `app status` before using platform operations.
 
 Run requests with [invoke-jobs-cli.ps1](scripts/invoke-jobs-cli.ps1). It writes UTF-8 JSON without BOM, including Chinese arguments, and prints the response. For operation schemas, use [the project CLI guide](../../AI-CLI-操作指南.md) when working from the checkout.
 
 ```powershell
-& ./scripts/invoke-jobs-cli.ps1 -CliPath $cli -Operation auth.status -Arguments @{sourceId='zhilian'}
+$cli = & ./scripts/find-jobs-cli.ps1
+& $cli capabilities
+& ./scripts/invoke-jobs-cli.ps1 -CliPath $cli -Operation app.status
 ```
 
 - If WPF is unavailable, ask the user to start it. Use `auth.login.start` to let WPF restore its saved session. Pause for manual login only when WPF requests it.
