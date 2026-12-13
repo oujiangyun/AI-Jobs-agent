@@ -12,6 +12,19 @@ if ($hint) {
     return (Resolve-Path -LiteralPath $hint).ProviderPath
 }
 
+# 优先读取上次连通 WPF 的路径。移动项目后，旧路径失效会继续定向查找。
+$cache = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'AIJobsAgent\cli.path' }
+if ($cache -and (Test-Path -LiteralPath $cache -PathType Leaf)) {
+    try {
+        $registered = ([IO.File]::ReadAllText($cache)).Trim()
+        if ($registered -and [IO.Path]::IsPathRooted($registered) -and
+            (Test-Path -LiteralPath $registered -PathType Leaf)) {
+            return (Resolve-Path -LiteralPath $registered).ProviderPath
+        }
+    }
+    catch { Write-Verbose 'CLI 路径登记不可读，继续定向查找。' }
+}
+
 # 正在运行的 WPF 可以提供安装目录；只向上检查有限层级的固定文件名。
 $startFolders = @(
     Get-Process -Name MonkeyJob -ErrorAction SilentlyContinue | ForEach-Object {

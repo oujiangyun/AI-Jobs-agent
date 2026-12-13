@@ -52,7 +52,8 @@ $cli = ".\resume-cli.cmd"
 | `auth.status` | `{"sourceId":"boss"}` | 查询登录状态 |
 | `auth.login.start` | `{"sourceId":"boss"}` | 在 WPF 可见浏览器打开登录页面 |
 | `jobs.search` | `{"sourceId":"zhilian","keyword":"AI Agent","city":"广州","maxResults":15}` | 搜索并返回含稳定 `jobId` 的岗位卡片 |
-| `jobs.detail` | `{"jobId":"zhilian_..."}` | 在 WPF 当前标签页打开岗位详情并返回描述 |
+| `jobs.detail` | `{"jobId":"zhilian_..."}` 或 `{"resultRef":"result_..."}` | 打开并核对 JD。仅对入选的临时引用解析正式岗位 ID |
+| `jobs.match` | `{"jobId":"zhilian_..."}` | 可选。用户指定使用 WPF 匹配时，用 WPF 已保存的画像判断岗位，返回 `Matched`、`NeedsReview` 或 `NotMatched` 及 `reason` |
 | `application.decide` | `{"jobId":"zhilian_...","decision":"apply","reason":"..."}` | 保存 AI 的筛选决定；`apply` 只允许继续准备，不会对外投递 |
 | `application.prepare` | `{"jobId":"zhilian_..."}` | 检查登录、岗位和投递按钮，打开 WPF 人工审核窗口 |
 | `application.status` | `{"applicationId":"app_..."}` 或 `{"jobId":"zhilian_..."}` | 查询申请记录、人工审批及提交结果 |
@@ -71,7 +72,17 @@ $cli = ".\resume-cli.cmd"
 
 关键字段：`windowOpen` 表示 WPF 子进程树中是否有可见 Chromium 窗口，`playwrightConnected` 表示自动化控制连接是否正常，`pageOpen` / `pageCount` 表示当前运行时可枚举的标签页，`browserReady` 表示 CLI 当前主页面可操作。若窗口开着而 `browserReady=false`，不要重复启动浏览器；页面控制需人工检查或恢复。
 
-登录和浏览器操作支持来源：`boss`、`zhilian`、`job51`。岗位搜索、详情和申请工作流当前只接入 `zhilian`；城市支持广州、北京、上海、深圳、武汉、成都和不限（可传城市名或“XX市”）；默认广州、最多返回 15 条（上限 30）。搜索通过智联当前页面表单发起：接受 `/sou/` 搜索路由，或智联在 `/jobs/` 页面内更新且可核验的岗位卡片集合；后一种情况还要求搜索词仍在搜索框中，并逐条核验关键词和岗位城市。只有获得可识别的智联岗位详情链接才会返回和保存岗位 ID。若页面未变化、卡片/城市无法核验或平台要求验证，会返回 `NEEDS_HUMAN`，不会把首页推荐误报为搜索结果。搜索不会投递。投递 V1 使用智联账号当前默认在线简历，不会上传 CLI 本地简历文件，也不接 BOSS 的“立即沟通”。显式 `browser.open.url` 必须是支持平台的 HTTPS 地址。遇到 `UNSUPPORTED_SOURCE`、`UNSUPPORTED_CITY`、`UNSUPPORTED_ACTION` 或参数校验失败时，读取错误并停止，不要尝试未声明的接口。
+登录和浏览器操作支持来源：`boss`、`zhilian`、`job51`。岗位搜索、详情和申请工作流当前只接入 `zhilian`；智联搜索支持传入 `location: {"city":"广州","district":"番禺"}`，区县可省略。WPF 负责打开地区弹窗、操作并核验选择，返回 `actualLocation`；无法核验时返回 `LOCATION_NOT_CONFIRMED`，并指出阶段。旧 `city` 参数继续兼容，不能与 `location` 同时传。两者都省略时沿用当前页面地区。每次默认最多返回 15 条（上限 30）。搜索通过智联当前页面表单发起：接受 `/sou/` 搜索路由，或智联在 `/jobs/` 页面内更新且可核验的岗位卡片集合；后一种情况还要求搜索词仍在搜索框中，并逐条核验关键词和岗位城市。只有获得可识别的智联岗位详情链接才会返回和保存岗位 ID。若页面未变化、卡片/城市无法核验或平台要求验证，会返回 `NEEDS_HUMAN`，不会把首页推荐误报为搜索结果。搜索不会投递。投递 V1 使用智联账号当前默认在线简历，不会上传 CLI 本地简历文件，也不接 BOSS 的“立即沟通”。显式 `browser.open.url` 必须是支持平台的 HTTPS 地址。遇到 `UNSUPPORTED_SOURCE`、`UNSUPPORTED_CITY`、`UNSUPPORTED_ACTION` 或参数校验失败时，读取错误并停止，不要尝试未声明的接口。
+
+外部 AI 默认根据用户授权提供的简历信息和 JD 自行判断，再通过 `application.decide` 保存结论和理由。WPF 可以独立使用自己的画像和模型进行匹配。
+
+## 耗时诊断
+
+分段诊断需要支持 `--timings` 和 `measureTiming` 的 CLI/WPF 构建。本节数字来自本地验证构建。
+
+用 `Measure-Command { & $cli capabilities | Out-Null }` 测量启动基线。它包含启动器、.NET 和命令本身的输出开销。给控制请求加顶层字段 `"measureTiming":true`，用 `execute --input-file request.json --timings` 执行。标准错误输出 `pipeConnectMs`，响应中的 `wpfOperationMs` 包含 WPF 操作、网页等待和结果解析。
+
+本机 5 次启动基线约为 131–181 ms，空闲管道连接约为 2–4 ms。智联网页打开约为 5.73 s，4 次搜索为 0.61–5.22 s，读取当前页面快照约为 181 ms。网页打开和搜索主要耗时在 WPF 端，当前仍使用单次调用。投递逐条读取回执，遇到待核实结果暂停后续投递。
 
 ## 登录流程与人工步骤
 
@@ -137,6 +148,14 @@ CLI 和 AI 不得收集、传入、读取或输出密码、短信验证码、Coo
 ```
 
 `SUCCESS` 响应的 `data.jobs` 含 `title`、`url`、`text`（岗位卡片摘要）和 `description`（可读取到时）；`unresolvedJobCount` 表示列表卡片中无法关联稳定岗位链接的数量。当前智联新版页面通过 `.job-list-panel .job-card` 提供左侧岗位列表，通过 `.job-description__content` 提供当前选中岗位详情。CLI 会通过页面搜索框发起搜索；若卡片没有直接岗位链接，会逐张选中卡片，从对应详情面板读取岗位链接与描述，再生成稳定 `jobId`。若搜索结果由 SPA 留在 `/jobs/`，CLI 还会核验搜索框关键词、岗位卡片集合及卡片内的关键词和城市信息。无法取得稳定链接或无法核验筛选条件时返回 `NEEDS_HUMAN`，不会保存无效岗位。选中卡片不会提交简历。
+
+### 轻量搜索
+
+为 `jobs.search` 传入 `mode: "summary"`，只读取列表卡片，不点击岗位，也不返回完整 JD。旧调用省略 mode 时沿用完整搜索。可选的 `fields` 字符串数组裁剪显示字段，岗位或列表引用标识会保留。
+
+有稳定链接的记录直接返回 `jobId`。无链接时返回 `resultRef`，先粗筛，再把入选引用交给 `jobs.detail` 获取正式岗位 ID。列表刷新、离开当前页面或再次搜索后，临时引用可能无法核验，届时应重新搜索。
+
+投递成功回执默认只返回岗位、公司、申请状态、提交时间和平台证据。重复提交已成功的申请返回 `ALREADY_SUBMITTED`、`duplicate: true` 和原回执。需要查看网页时独立调用 `browser.snapshot`。
 
 ## 示例：准备并投递一个智联岗位
 
