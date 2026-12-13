@@ -47,6 +47,7 @@ public abstract class BaseJobPlatformService : IJobPlatformService, IDisposable
 
     // 抽象属性 - 由子类实现
     public abstract string PlatformName { get; }
+    public abstract IJobPlatformBrowserOperations BrowserOperations { get; }
     protected abstract string LoginUrl { get; }
     protected abstract string BaseSearchUrl { get; }
     protected abstract string DataFileName { get; }
@@ -80,7 +81,6 @@ public abstract class BaseJobPlatformService : IJobPlatformService, IDisposable
         var runCancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         _cancellationTokenSource = runCancellationTokenSource;
         var runToken = runCancellationTokenSource.Token;
-        int _maxPage = 99; // 默认最大页数，可由子类根据需要调整
         var result = new JobSearchResult
         {
             Platform = PlatformName,
@@ -109,26 +109,15 @@ public abstract class BaseJobPlatformService : IJobPlatformService, IDisposable
             // 将当前查询条件保存到基类字段，供基类通用过滤逻辑使用
             _currentCriteria = criteria;
 
-            // 3. 搜索职位列表
             _logger.LogInformation("开始搜索职位列表...");
-
-
-            int jobsCount = 0;
-
-
-
-
-
-
-            List<Job> jobs = await DoWork(criteria, runToken);
-
+            var jobs = await DoWork(criteria, runToken);
 
             result.AppliedJobs.AddRange(jobs);
 
             result.TotalCount = jobs.Count;
             result.Success = true;
             result.EndTime = DateTime.Now;
-            _logger.LogInformation("{Platform}自动化运行完成，共投递{Count}个职位", PlatformName, jobsCount);
+            _logger.LogInformation("{Platform}自动化运行完成，共投递{Count}个职位", PlatformName, result.TotalCount);
         }
         catch (JobMatchStoppedException ex)
         {
@@ -154,6 +143,9 @@ public abstract class BaseJobPlatformService : IJobPlatformService, IDisposable
             _logger.LogError(ex, "{Platform}自动化运行出错", PlatformName);
             result.Success = false;
             result.ErrorMessage = ex.Message;
+            // 中途失败仍然保留本轮已确认的投递结果。
+            result.AppliedJobs = _resultList.ToList();
+            result.TotalCount = result.AppliedJobs.Count;
             result.EndTime = DateTime.Now;
         }
         finally
@@ -766,8 +758,20 @@ public abstract class BaseJobPlatformService : IJobPlatformService, IDisposable
     /// <param name="operationName">操作名称（用于日志）</param>
     /// <param name="jobInfo">职位信息（用于错误消息）</param>
     /// <returns>投递结果</returns>
+    // 只记录明确不匹配的岗位，其他状态仍交给平台决定怎样关闭页面和停止运行。
+    protected async Task<JobMatchResult> EvaluateJobAsync(Job job, string keywords, string greeting,
+        string filter, CancellationToken cancellationToken)
+    {
+        var match = await _aiService.CheckJobAsync(keywords, job.JobName, job.JobInfo, greeting, filter, cancellationToken);
+        if (match.Status == JobMatchStatus.NotMatched)
+            await MarkJobAsViewedAsync(job, match.Reason);
+        return match;
+    }
+
     protected static void StopBatchIfRequired(ApplyResult result)
     {
+        if (result.RequiresVerification)
+            throw new SubmissionUncertainException(result.Message);
         if (result.JobMatch is { StopsBatch: true } match)
             throw new JobMatchStoppedException(match);
     }
@@ -777,67 +781,31 @@ public abstract class BaseJobPlatformService : IJobPlatformService, IDisposable
         public JobMatchResult Match { get; } = match;
     }
 
-    protected virtual async Task<ApplyResult> ExecuteApplyWithRetryAsync(
+    protected virtual async Task<ApplyResult> ExecuteApplyOnceAsync(
         Func<Task<ApplyResult>> operation,
         string operationName,
         string jobInfo = "",
         CancellationToken cancellationToken = default)
     {
-        if (_retryService != null)
+        // 此委托可能已经点击投递或发送消息，只执行一次。
+        try
         {
-            // 使用 RetryService 进行智能重试
-            var retryPolicy = _retryService.CreateAdaptiveRetryPolicy(PlatformName);
-
-            try
-            {
-                return await _retryService.ExecuteWithRetryAsync(
-                    operation,
-                    retryPolicy,
-                    operationName,
-                    PlatformName,
-                    cancellationToken);
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                var errorMsg = string.IsNullOrEmpty(jobInfo)
-                    ? $"{operationName}最终失败: {ex.Message}"
-                    : $"{operationName}最终失败 ({jobInfo}): {ex.Message}";
-
-                LogErrorToUI(errorMsg, ex);
-                return ApplyResult.CreateFailure(errorMsg);
-            }
+            cancellationToken.ThrowIfCancellationRequested();
+            return await operation();
         }
-        else
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            // 如果没有 RetryService，直接执行并捕获异常
-            try
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                return await operation();
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                var errorMsg = string.IsNullOrEmpty(jobInfo)
-                    ? $"{operationName}失败: {ex.Message}"
-                    : $"{operationName}失败 ({jobInfo}): {ex.Message}";
-
-                _logger.LogError(ex, errorMsg);
-                return ApplyResult.CreateFailure(errorMsg);
-            }
+            throw;
+        }
+        catch (Exception ex)
+        {
+            var target = string.IsNullOrWhiteSpace(jobInfo) ? operationName : $"{operationName} ({jobInfo})";
+            var message = $"{target}失败: {ex.Message}";
+            LogErrorToUI(message, ex);
+            return ApplyResult.CreateFailure(message);
         }
     }
 
-    /// <summary>
-    /// 安全地等待指定时间，支持取消
-    /// </summary>
     protected virtual async Task SafeDelayAsync(int seconds, CancellationToken cancellationToken = default)
     {
         try

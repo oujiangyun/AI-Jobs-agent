@@ -7,6 +7,9 @@ public static class SearchSelectors
 {
     public static JsonElement Load(string platform) => LoadSection(platform, "search");
 
+    // 各平台可以独立配置地区弹窗，搜索字段与登录标志不受影响。
+    public static JsonElement LoadLocationPicker(string platform) => LoadSection(platform, "locationPicker");
+
     public static string LoadLoginIndicator(string platform)
     {
         var login = LoadSection(platform, "login");

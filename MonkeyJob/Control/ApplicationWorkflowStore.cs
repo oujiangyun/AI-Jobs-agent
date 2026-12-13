@@ -110,7 +110,21 @@ internal sealed class ApplicationWorkflowStore
 
     public bool IsRecordedSubmitted(string jobId)
     {
-        lock (_gate) return _state.Applications.Values.Any(x => x.JobId == jobId && x.State == "SUBMITTED");
+        lock (_gate) return _state.Applications.Values.Any(x => x.JobId == jobId && x.State is "SUBMITTED" or "SUBMITTED_UNRECORDED");
+    }
+
+    // 只有已确认且带证据的回执可以补写到 WPF 的投递历史。
+    public IReadOnlyList<(StoredJob Job, DateTimeOffset SubmittedAt)> GetConfirmedSubmissions(string sourceId)
+    {
+        lock (_gate)
+        {
+            return _state.Applications.Values
+                .Where(app => app.SourceId == sourceId && app.SubmittedAt.HasValue &&
+                    (app.State is "SUBMITTED" or "SUBMITTED_UNRECORDED") &&
+                    !string.IsNullOrWhiteSpace(app.Evidence) && _state.Jobs.ContainsKey(app.JobId))
+                .Select(app => (_state.Jobs[app.JobId], app.SubmittedAt!.Value))
+                .ToArray();
+        }
     }
 
     public void SaveApplication(StoredApplication application)

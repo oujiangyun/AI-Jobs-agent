@@ -12,6 +12,9 @@ public interface IJobPlatformService
     /// </summary>
     string PlatformName { get; }
 
+    /// <summary>当前平台接入的宿主浏览器能力。</summary>
+    IJobPlatformBrowserOperations BrowserOperations { get; }
+
     /// <summary>
     /// 运行自动化任务
     /// </summary>

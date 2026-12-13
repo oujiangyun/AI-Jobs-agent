@@ -19,6 +19,12 @@ namespace JobsManage.Platforms;
 /// </summary>
 public class BossService : BaseJobPlatformService
 {
+    // 独立运行和 WPF CLI 使用同一平台浏览器能力。
+    public static IJobPlatformBrowserOperations Browser { get; } =
+        new PlatformBrowserOperations(() => new("zhipin.com", "https://www.zhipin.com/", "https://www.zhipin.com/", "Data/boss_cookie.json", "a[href*='/web/boss/chat'], a[href*='/web/boss/recommend'], .nav-figure", "BOSS直聘"));
+
+    public override IJobPlatformBrowserOperations BrowserOperations => Browser;
+
     private readonly BossConfig _bossConfig;
     private readonly AppConfig _appConfig;
 
@@ -57,7 +63,8 @@ public class BossService : BaseJobPlatformService
         CSharpAIService aiService,
         AppConfig appConfig,
         DataManager? dataManager = null,
-        Action<string>? uiLogAction = null) : base(httpClient, logger, aiService, uiLogAction, dataManager)
+        Action<string>? uiLogAction = null,
+        RetryService? retryService = null) : base(httpClient, logger, aiService, uiLogAction, dataManager, retryService)
     {
         _appConfig = appConfig;
         _bossConfig = appConfig.Boss;
@@ -233,8 +240,8 @@ public class BossService : BaseJobPlatformService
 
     public async Task<ApplyResult> ApplyJobAsync(Job job, string message, CancellationToken cancellationToken = default)
     {
-        // 使用基类的通用重试方法
-        return await ExecuteApplyWithRetryAsync(
+        // 点击和读取回执只执行一次。
+        return await ExecuteApplyOnceAsync(
             async () => await ApplyJobInternalAsync(job, message, cancellationToken),
             "投递职位",
             $"{job.CompanyName} - {job.JobName}", cancellationToken);
@@ -328,6 +335,7 @@ public class BossService : BaseJobPlatformService
     /// </summary>
     protected virtual async Task<ApplyResult> ApplyJobInternalAsync(Job job, string message, CancellationToken cancellationToken)
     {
+        var sendStarted = false;
         try
         {
             var page = PlaywrightUtil.GetPageObject();
@@ -359,18 +367,14 @@ public class BossService : BaseJobPlatformService
             string finalMessage = message;
             if (_bossConfig.EnableAI)
             {
-                var aiResult = await _aiService.CheckJobAsync(
+                var aiResult = await EvaluateJobAsync(job,
                     string.Join(",", _bossConfig.Keywords),
-                    job.JobName,
-                    job.JobInfo,
                     _bossConfig.SayHi,
                     string.Join(",", _appConfig.FilterKeywords),
                     cancellationToken);
 
                 if (aiResult.Status != JobMatchStatus.Matched)
                 {
-                    if (aiResult.Status == JobMatchStatus.NotMatched)
-                        await MarkJobAsViewedAsync(job, aiResult.Reason);
 
                     try
                     {
@@ -465,6 +469,8 @@ public class BossService : BaseJobPlatformService
             var sendBtn = detailPage.Locator(Locators.SendBtn);
             if (await sendBtn.CountAsync() > 0)
             {
+                cancellationToken.ThrowIfCancellationRequested();
+                sendStarted = true;
                 await sendBtn.First.ClickAsync();
                 await Task.Delay(1000);
 
@@ -486,7 +492,7 @@ public class BossService : BaseJobPlatformService
         catch (Exception ex)
         {
             LogErrorToUI($"投递简历时发生错误: {job.JobName}", ex);
-            return ApplyResult.CreateFailure($"投递异常: {ex.Message}");
+            return new ApplyResult { Message = $"沟通异常: {ex.Message}", RequiresVerification = sendStarted };
         }
     }
 
@@ -744,13 +750,13 @@ public class BossService : BaseJobPlatformService
                     // 投递间隔
                     await SafeDelayAsync(_bossConfig.WaitTime, cancellationToken);
                 }
-                catch (Exception ex) when (ex is not JobMatchStoppedException && !cancellationToken.IsCancellationRequested)
+                catch (Exception ex) when (ex is not (JobMatchStoppedException or SubmissionUncertainException) && !cancellationToken.IsCancellationRequested)
                 {
                     LogWarningToUI($"Boss直聘处理第 {i + 1} 个职位卡片失败", ex);
                 }
             }
         }
-        catch (Exception ex) when (ex is not JobMatchStoppedException && !cancellationToken.IsCancellationRequested)
+        catch (Exception ex) when (ex is not (JobMatchStoppedException or SubmissionUncertainException) && !cancellationToken.IsCancellationRequested)
         {
             LogErrorToUI("Boss直聘解析和投递过程中发生错误", ex);
         }

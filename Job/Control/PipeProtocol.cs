@@ -9,6 +9,15 @@ public static class PipeProtocol
 {
     public const string SchemaVersion = "1.0";
 
+    // CLI 离线发现和 WPF 在线查询共用操作列表。
+    public static IReadOnlyList<string> Operations { get; } = Array.AsReadOnly(new[]
+    {
+        "app.capabilities", "app.status", "health.check", "browser.status", "browser.window.status", "browser.open",
+        "browser.snapshot", "browser.close", "auth.status", "auth.login.start", "jobs.location.set",
+        "jobs.search", "jobs.detail", "jobs.match", "application.decide", "application.prepare",
+        "application.status", "application.waitForDecision", "application.cancel", "application.submit"
+    });
+
     public static string GetCurrentUserPipeName()
     {
         if (!OperatingSystem.IsWindows())
