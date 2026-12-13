@@ -22,6 +22,8 @@ $cli = ".\resume-cli.cmd"
 
 ## 统一请求方式
 
+首次安装或移动目录后，可在 WPF 关闭时运行 `find-jobs-cli.ps1 -Register -CliPath <resume-cli.cmd 路径>`，登记当前 Windows 用户的 CLI 路径。连接后可调用 `app.capabilities` 核对当前 WPF 支持的操作，用 `health.check` 查看浏览器、登录、地区弹窗和授权状态。
+
 所有 WPF 操作使用 UTF-8 JSON 对象，经 `execute --input-file` 传递。用唯一 `requestId`，协议版本为 `1.0`：
 
 ```json
@@ -52,10 +54,13 @@ $cli = ".\resume-cli.cmd"
 | `auth.status` | `{"sourceId":"boss"}` | 查询登录状态 |
 | `auth.login.start` | `{"sourceId":"boss"}` | 在 WPF 可见浏览器打开登录页面 |
 | `jobs.search` | `{"sourceId":"zhilian","keyword":"AI Agent","city":"广州","maxResults":15}` | 搜索并返回含稳定 `jobId` 的岗位卡片 |
-| `jobs.detail` | `{"jobId":"zhilian_..."}` 或 `{"resultRef":"result_..."}` | 打开并核对 JD。仅对入选的临时引用解析正式岗位 ID |
+| `jobs.location.set` | `{"sourceId":"zhilian","location":{"city":"广州","district":"番禺"}}` | 设置并核验地区，返回 `verified` 和地区参数。地区弹窗失败时由 WPF 恢复一次 |
+| `jobs.detail` | `{"jobId":"zhilian_..."}` 或 `{"resultRef":"result_..."}` | 回源并核对 JD，`descriptionSource` 表示来源。只有取得非空 JD 才可记录投递决定 |
 | `jobs.match` | `{"jobId":"zhilian_..."}` | 可选。用户指定使用 WPF 匹配时，用 WPF 已保存的画像判断岗位，返回 `Matched`、`NeedsReview` 或 `NotMatched` 及 `reason` |
 | `application.decide` | `{"jobId":"zhilian_...","decision":"apply","reason":"..."}` | 保存 AI 的筛选决定；`apply` 只允许继续准备，不会对外投递 |
+| `application.cancel` | `{"applicationId":"app_..."}` | 取消待人工确认的申请，可在取消后重新准备 |
 | `application.prepare` | `{"jobId":"zhilian_..."}` | 检查登录、岗位和投递按钮，打开 WPF 人工审核窗口 |
+| `application.waitForDecision` | `{"applicationId":"app_...","timeout":60}` | 提醒 WPF 将当前审核窗置前，最多等待 1–120 秒。超时仍待审时返回 `timedOut:true` |
 | `application.status` | `{"applicationId":"app_..."}` 或 `{"jobId":"zhilian_..."}` | 查询申请记录、人工审批及提交结果 |
 | `application.submit` | `{"applicationId":"app_..."}` | 执行已由 WPF 逐条批准或临时授权的投递动作 |
 
@@ -77,8 +82,6 @@ $cli = ".\resume-cli.cmd"
 外部 AI 默认根据用户授权提供的简历信息和 JD 自行判断，再通过 `application.decide` 保存结论和理由。WPF 可以独立使用自己的画像和模型进行匹配。
 
 ## 耗时诊断
-
-分段诊断需要支持 `--timings` 和 `measureTiming` 的 CLI/WPF 构建。本节数字来自本地验证构建。
 
 用 `Measure-Command { & $cli capabilities | Out-Null }` 测量启动基线。它包含启动器、.NET 和命令本身的输出开销。给控制请求加顶层字段 `"measureTiming":true`，用 `execute --input-file request.json --timings` 执行。标准错误输出 `pipeConnectMs`，响应中的 `wpfOperationMs` 包含 WPF 操作、网页等待和结果解析。
 
@@ -153,11 +156,17 @@ CLI 和 AI 不得收集、传入、读取或输出密码、短信验证码、Coo
 
 为 `jobs.search` 传入 `mode: "summary"`，只读取列表卡片，不点击岗位，也不返回完整 JD。旧调用省略 mode 时沿用完整搜索。可选的 `fields` 字符串数组裁剪显示字段，岗位或列表引用标识会保留。
 
+`company` 和 `location` 分开返回。搜索排除 WPF 中已拉黑的公司和岗位，并返回 `applied`（该岗位已投）与 `companyApplied`（该公司有投递历史）。需要排除整家公司时传 `excludeAppliedCompanies:true`。带明确回执的 CLI 历史可补写到 WPF 投递数据库。
+
+可传 `keywords:["AI Agent","Go"]` 替代单个 `keyword`。多词搜索逐词执行完整搜索，按稳定 `jobId` 合并去重，并按 `maxResults` 限制最终条数。中途出错时返回已完成词和部分结果，供调用方判断是否继续。
+
 有稳定链接的记录直接返回 `jobId`。无链接时返回 `resultRef`，先粗筛，再把入选引用交给 `jobs.detail` 获取正式岗位 ID。列表刷新、离开当前页面或再次搜索后，临时引用可能无法核验，届时应重新搜索。
 
 投递成功回执默认只返回岗位、公司、申请状态、提交时间和平台证据。重复提交已成功的申请返回 `ALREADY_SUBMITTED`、`duplicate: true` 和原回执。需要查看网页时独立调用 `browser.snapshot`。
 
 ## 示例：准备并投递一个智联岗位
+
+标准顺序是 **读取 JD → `application.decide` → `application.prepare` → 用户在 WPF 确认 → `application.submit` → 查回执**。可在 `application.decide` 传 `prepare:true` 合并前两项操作，并在成功准备后直接拿到 `applicationId`。`application.waitForDecision` 可代替定时查状态。仍须看到 `APPROVED` 才可提交。
 
 从 `jobs.search` 的 `data.jobs` 取一个 `jobId`，AI 判断值得继续后先调用 `application.decide` 设置 `decision=apply`，再调用 `application.prepare`。WPF 优先定位列表内的岗位并核验右侧面板，必要时在准备阶段打开独立详情页。`decision=skip` 或 `pending` 不可准备投递。`prepare` 返回 `WAITING_CONFIRM` 后，用户需要在 WPF 审核窗口确认。再用新 `requestId` 调用 `application.status`；只有 `data.state` 为 `APPROVED` 才调用 `application.submit`。提交后读取 `application.status`。如果结果为 `NEEDS_HUMAN` 或错误码 `SUBMISSION_UNCERTAIN`，不要重试。
 

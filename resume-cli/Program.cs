@@ -12,10 +12,11 @@ if (args.Length == 1 && args[0] == "capabilities")
     Console.WriteLine(JsonSerializer.Serialize(new
     {
         schemaVersion = PipeProtocol.SchemaVersion,
+        cliVersion = typeof(PipeProtocol).Assembly.GetName().Version?.ToString(),
         transport = "windows_named_pipe",
         aiInstructions = "../AI-CLI-操作指南.md",
         commands = new[] { "app status", "execute --stdin", "execute --input-file request.json" },
-        operations = new[] { "app.status", "browser.status", "browser.window.status", "browser.open", "browser.snapshot", "browser.close", "auth.status", "auth.login.start", "jobs.search", "jobs.detail", "application.decide", "application.prepare", "application.status", "application.submit" },
+        operations = PipeProtocol.Operations,
         sources = new[] { "boss", "zhilian", "job51" },
         supportedSourcesByOperation = new { jobsSearch = new[] { "zhilian" }, jobsDetail = new[] { "zhilian" }, applications = new[] { "zhilian" } }
     }, json));
@@ -87,13 +88,18 @@ if (args.Length >= 1 && args[0] == "execute")
     {
         using var parsedRequest = JsonDocument.Parse(requestJson);
         if (parsedRequest.RootElement.ValueKind != JsonValueKind.Object) throw new JsonException();
+        // 管道协议每行一条消息。把使用缩进的输入文件也编码为单行。
+        requestJson = JsonSerializer.Serialize(parsedRequest.RootElement, new JsonSerializerOptions
+        {
+            Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+        });
     }
     catch (JsonException)
     {
         Console.WriteLine(JsonSerializer.Serialize(new { status = "FAILED", code = "INVALID_JSON", message = "请求必须是有效的 JSON 对象。" }, json));
         return 2;
     }
-    var response = await WpfControlClient.SendAsync(requestJson);
+    var response = await WpfControlClient.SendAsync(requestJson, measureTiming: args.Contains("--timings"));
     Console.WriteLine(response.Json);
     return response.ExitCode;
 }

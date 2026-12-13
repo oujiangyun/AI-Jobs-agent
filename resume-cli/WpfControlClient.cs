@@ -1,16 +1,21 @@
 using System.IO.Pipes;
+using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using JobsManage.Control;
 
 internal static class WpfControlClient
 {
-    public static async Task<(string Json, int ExitCode)> SendAsync(string requestJson, CancellationToken cancellationToken = default)
+    public static async Task<(string Json, int ExitCode)> SendAsync(string requestJson, bool measureTiming = false, CancellationToken cancellationToken = default)
     {
         try
         {
             await using var pipe = new NamedPipeClientStream(".", PipeProtocol.GetCurrentUserPipeName(), PipeDirection.InOut, PipeOptions.Asynchronous);
+            var connectStart = Stopwatch.GetTimestamp();
             await pipe.ConnectAsync(2000, cancellationToken);
+            // 耗时通过标准错误输出，保持标准输出仍然只有协议响应。
+            if (measureTiming)
+                Console.Error.WriteLine(JsonSerializer.Serialize(new { pipeConnectMs = Stopwatch.GetElapsedTime(connectStart).TotalMilliseconds }));
             using var reader = new StreamReader(pipe, new UTF8Encoding(false), false, 4096, leaveOpen: true);
             await using var writer = new StreamWriter(pipe, new UTF8Encoding(false), 4096, leaveOpen: true) { AutoFlush = true };
             await writer.WriteLineAsync(requestJson.AsMemory(), cancellationToken);

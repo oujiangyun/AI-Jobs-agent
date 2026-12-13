@@ -1,7 +1,9 @@
 using System.IO.Pipes;
 using System.IO;
+using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using JobsManage.Control;
 
 namespace MonkeyJob.Control;
@@ -51,7 +53,18 @@ internal sealed class LocalControlServer : IAsyncDisposable
                     try
                     {
                         using var document = JsonDocument.Parse(line);
+                        // 仅在诊断请求中记录 WPF 处理耗时，包含浏览器操作及结果解析。
+                        var start = Stopwatch.GetTimestamp();
                         response = await _handler(document.RootElement, cancellationToken).ConfigureAwait(false);
+                        if (document.RootElement.ValueKind == JsonValueKind.Object &&
+                            document.RootElement.TryGetProperty("measureTiming", out var enabled) &&
+                            enabled.ValueKind == JsonValueKind.True)
+                        {
+                            var elapsedMs = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+                            var measuredResponse = JsonSerializer.SerializeToNode(response)!.AsObject();
+                            measuredResponse["wpfOperationMs"] = elapsedMs;
+                            response = measuredResponse;
+                        }
                     }
                     catch (JsonException)
                     {

@@ -19,6 +19,12 @@ namespace JobsManage.Platforms;
 /// </summary>
 public class ZhilianService : BaseJobPlatformService
 {
+    // 独立运行和 WPF CLI 使用同一平台浏览器能力。
+    public static IJobPlatformBrowserOperations Browser { get; } =
+        new ZhilianBrowserOperations();
+
+    public override IJobPlatformBrowserOperations BrowserOperations => Browser;
+
     private readonly ZhilianConfig _zhilianConfig;
     private readonly AppConfig _appConfig;
     private int _maxPage = 500;
@@ -68,7 +74,8 @@ public class ZhilianService : BaseJobPlatformService
         CSharpAIService aiService,
         AppConfig config,
         DataManager? dataManager = null,
-        Action<string>? uiLogAction = null) : base(httpClient, logger, aiService, uiLogAction, dataManager)
+        Action<string>? uiLogAction = null,
+        RetryService? retryService = null) : base(httpClient, logger, aiService, uiLogAction, dataManager, retryService)
     {
         _zhilianConfig = config.Zhilian;
         _appConfig = config;
@@ -415,7 +422,7 @@ public class ZhilianService : BaseJobPlatformService
                 {
                     throw;
                 }
-                catch (Exception ex) when (ex is not JobMatchStoppedException)
+                catch (Exception ex) when (ex is not (JobMatchStoppedException or SubmissionUncertainException))
                 {
                     LogWarningToUI($"解析第 {i + 1} 个职位卡片失败", ex);
                 }
@@ -425,7 +432,7 @@ public class ZhilianService : BaseJobPlatformService
         {
             throw;
         }
-        catch (Exception ex) when (ex is not JobMatchStoppedException)
+        catch (Exception ex) when (ex is not (JobMatchStoppedException or SubmissionUncertainException))
         {
             LogErrorToUI("智联招聘解析和投递过程中发生错误", ex);
         }
@@ -703,16 +710,10 @@ public class ZhilianService : BaseJobPlatformService
                 }
             }
 
-            // 获取职位描述
-            var descriptionElement = detailPage.Locator(Locators.JobDescription);
-            if (await descriptionElement.CountAsync() > 0)
-            {
-                var description = await descriptionElement.First.InnerTextAsync();
-                if (!string.IsNullOrEmpty(description))
-                {
-                    jobInfo.JobInfo = (jobInfo.JobInfo ?? "") + $"\n\n职位描述:\n{description}";
-                }
-            }
+            // 复用智联浏览器实现的 JD 提取，保留独立运行使用的岗位字段。
+            var description = await ZhilianBrowserOperations.ReadDescriptionAsync(detailPage);
+            if (!string.IsNullOrWhiteSpace(description))
+                jobInfo.JobInfo = (jobInfo.JobInfo ?? "") + $"\n\n职位描述:\n{description}";
 
             LogToUI($"获取职位信息成功：【{jobInfo.CompanyName}】-【{jobInfo.JobName}】-【{jobInfo.Salary}】-【{jobInfo.JobArea}】");
         }
@@ -835,8 +836,8 @@ public class ZhilianService : BaseJobPlatformService
 
     public async Task<ApplyResult> ApplyJobAsync(IPage detailPage, SearchCriteria searchCriteria, Job job, CancellationToken cancellationToken = default)
     {
-        // 使用基类的通用重试方法
-        return await ExecuteApplyWithRetryAsync(
+        // 点击和读取回执只执行一次。
+        return await ExecuteApplyOnceAsync(
             async () => await ApplyJobInternalAsync(detailPage, searchCriteria, job, cancellationToken),
             "投递职位",
             cancellationToken: cancellationToken);
@@ -846,6 +847,7 @@ public class ZhilianService : BaseJobPlatformService
     {
         var result = new ApplyResult { Success = false };
 
+        var clickStarted = false;
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -854,11 +856,9 @@ public class ZhilianService : BaseJobPlatformService
             {
                 string filter = string.Join(",", _appConfig.FilterKeywords);
                 string keywords = string.Join(" ", criteria.Keywords);
-                var aiResult = await _aiService.CheckJobAsync(keywords, job.JobName, job.JobInfo, "", filter, cancellationToken);
+                var aiResult = await EvaluateJobAsync(job, keywords, "", filter, cancellationToken);
                 if (aiResult.Status != JobMatchStatus.Matched)
                 {
-                    if (aiResult.Status == JobMatchStatus.NotMatched)
-                        await MarkJobAsViewedAsync(job, aiResult.Reason);
 
                     return new ApplyResult { JobMatch = aiResult, Message = aiResult.Reason };
                 }
@@ -867,13 +867,16 @@ public class ZhilianService : BaseJobPlatformService
 
 
             // 查找投递按钮
-            var applyButton = detailPage.Locator(Locators.ApplyButton);
-            if (await applyButton.CountAsync() > 0)
+            var applyButton = await ZhilianBrowserOperations.GetApplyButtonAsync(detailPage);
+            if (await applyButton.CountAsync() == 1 && await applyButton.First.IsEnabledAsync())
             {
                 // 一旦开始点击投递，就继续读取平台回执，避免把已提交的结果误报成可重试。
                 cancellationToken.ThrowIfCancellationRequested();
                 var previousPages = detailPage.Context.Pages.ToHashSet();
-                await applyButton.First.ClickAsync();
+                clickStarted = true;
+                try { await applyButton.First.ClickAsync(); }
+                catch (PlaywrightException) { /* 点击可能已生效，继续查回执。 */ }
+                catch (TimeoutException) { /* 点击可能已生效，继续查回执。 */ }
 
                 var feedback = await ZhilianSubmissionFeedback.WaitForSuccessAsync(detailPage, previousPages);
                 if (feedback is { } receipt)
@@ -915,6 +918,7 @@ public class ZhilianService : BaseJobPlatformService
                     }
                     else
                     {
+                        result.RequiresVerification = true;
                         result.Message = string.IsNullOrWhiteSpace(feedbackText)
                             ? "投递状态未知，未检测到“已向对方发送简历和打招呼语”成功弹窗"
                             : $"投递状态未知，反馈内容：{feedbackText.Trim()}";
@@ -936,7 +940,11 @@ public class ZhilianService : BaseJobPlatformService
         }
         catch (Exception ex)
         {
-            result.Message = $"投递异常: {ex.Message}";
+            if (!result.Success)
+            {
+                result.RequiresVerification = clickStarted;
+                result.Message = $"投递异常: {ex.Message}";
+            }
             _logger.LogError(ex, "投递职位时发生异常");
         }
 

@@ -12,6 +12,9 @@ public class ApplyResult
 
     public JobMatchResult? JobMatch { get; set; }
 
+    // 点击已经发出时，缺少明确回执需要暂停本轮处理。
+    public bool RequiresVerification { get; set; }
+
     /// <summary>
     /// 结果消息
     /// </summary>
@@ -48,3 +51,4 @@ public class ApplyResult
         };
     }
 }
+internal sealed class SubmissionUncertainException(string message) : Exception(message);

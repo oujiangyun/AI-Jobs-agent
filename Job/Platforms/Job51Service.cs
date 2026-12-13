@@ -17,6 +17,12 @@ namespace JobsManage.Platforms;
 /// </summary>
 public class Job51Service : BaseJobPlatformService
 {
+    // 独立运行和 WPF CLI 使用同一平台浏览器能力。
+    public static IJobPlatformBrowserOperations Browser { get; } =
+        new PlatformBrowserOperations(() => new("51job.com", "https://login.51job.com/login.php?lang=c&url=https%3A%2F%2Fwww.51job.com%2F", "https://www.51job.com/", "Data/job51_cookie.json", "a:has-text('在线简历')", "前程无忧"));
+
+    public override IJobPlatformBrowserOperations BrowserOperations => Browser;
+
     private readonly Job51Config _job51Config;
     private readonly AppConfig _appConfig;
     private int _maxPage = 50;
@@ -67,7 +73,8 @@ public class Job51Service : BaseJobPlatformService
         CSharpAIService aiService,
         AppConfig config,
         Action<string> uiLogAction,
-        DataManager? dataManager = null) : base(httpClient, logger, aiService, uiLogAction, dataManager)
+        DataManager? dataManager = null,
+        RetryService? retryService = null) : base(httpClient, logger, aiService, uiLogAction, dataManager, retryService)
     {
         _job51Config = config.Job51;
         _appConfig = config;
@@ -410,7 +417,7 @@ public class Job51Service : BaseJobPlatformService
                 {
                     throw;
                 }
-                catch (Exception ex) when (ex is not JobMatchStoppedException)
+                catch (Exception ex) when (ex is not (JobMatchStoppedException or SubmissionUncertainException))
                 {
                     _logger.LogWarning(ex, "前程无忧解析第 {Index} 个职位卡片失败", i + 1);
                 }
@@ -424,7 +431,7 @@ public class Job51Service : BaseJobPlatformService
         {
             throw;
         }
-        catch (Exception ex) when (ex is not JobMatchStoppedException)
+        catch (Exception ex) when (ex is not (JobMatchStoppedException or SubmissionUncertainException))
         {
             _logger.LogError(ex, "前程无忧解析和投递过程中发生错误");
         }
@@ -580,8 +587,8 @@ public class Job51Service : BaseJobPlatformService
     /// <returns></returns>
     public async Task<ApplyResult> ApplyJobAsync(IPage detailPage, SearchCriteria criteria, Job job, CancellationToken cancellationToken = default)
     {
-        // 使用基类的通用重试方法
-        return await ExecuteApplyWithRetryAsync(
+        // 点击和读取回执只执行一次。
+        return await ExecuteApplyOnceAsync(
             async () => await ApplyJobInternalAsync(detailPage, criteria, job, cancellationToken),
             "投递职位", cancellationToken: cancellationToken);
     }
@@ -598,6 +605,7 @@ public class Job51Service : BaseJobPlatformService
     {
         var result = new ApplyResult { Success = false };
 
+        var clickStarted = false;
         try
         {
             //判断是否符合AI筛选
@@ -605,11 +613,9 @@ public class Job51Service : BaseJobPlatformService
             {
                 string filter = string.Join(",", _appConfig.FilterKeywords);
                 string keywords = string.Join(" ", criteria.Keywords);
-                var aiResult = await _aiService.CheckJobAsync(keywords, job.JobName, job.JobInfo, "", filter, cancellationToken);
+                var aiResult = await EvaluateJobAsync(job, keywords, "", filter, cancellationToken);
                 if (aiResult.Status != JobMatchStatus.Matched)
                 {
-                    if (aiResult.Status == JobMatchStatus.NotMatched)
-                        await MarkJobAsViewedAsync(job, aiResult.Reason);
 
                     try
                     {
@@ -624,74 +630,39 @@ public class Job51Service : BaseJobPlatformService
             }
 
 
-            // 查找投递按钮
-            var applyButton = detailPage.Locator(Locators.ApplyButton);
-            if (await applyButton.CountAsync() > 0)
+            var button = detailPage.Locator(Locators.ApplyButton).Locator("visible=true");
+            if (await button.CountAsync() != 1 || !await button.IsEnabledAsync())
+                return ApplyResult.CreateFailure("未找到唯一可用的投递按钮");
+
+            var previousPages = detailPage.Context.Pages.ToHashSet();
+            cancellationToken.ThrowIfCancellationRequested();
+            clickStarted = true;
+            try { await button.ClickAsync(); }
+            catch (PlaywrightException) { /* 点击可能已生效，继续核对结果页。 */ }
+            catch (TimeoutException) { /* 点击可能已生效，继续核对结果页。 */ }
+
+            var deadline = DateTime.UtcNow.AddSeconds(5);
+            while (DateTime.UtcNow < deadline)
             {
-                // 记录当前标签页数量
-                var context = detailPage.Context;
-                var initialPages = context.Pages.Count;
-
-                await applyButton.First.ClickAsync();
-              
-
-                // 检查是否打开了新页面
-                var currentPages = context.Pages;
-
-                // 切换到新打开的页面
-                var resultPage = currentPages.Last();
-                await resultPage.BringToFrontAsync();
-                await resultPage.WaitForLoadStateAsync(LoadState.DOMContentLoaded, new PageWaitForLoadStateOptions { Timeout = 5000 });
-
-                // 检查新页面中的投递结果
-                var applyResultElement = resultPage.Url;
-
-                if (applyResultElement != null)
+                // 只检查本次提交页与新开的标签页，避免误用之前的成功页。
+                var confirmed = detailPage.Context.Pages.FirstOrDefault(page => !page.IsClosed &&
+                    (page == detailPage || !previousPages.Contains(page)) &&
+                    Uri.TryCreate(page.Url, UriKind.Absolute, out var uri) &&
+                    PlatformBrowserOperations.IsHost("51job.com", uri.Host) &&
+                    uri.AbsolutePath.Contains("applysuccess", StringComparison.OrdinalIgnoreCase));
+                if (confirmed != null)
                 {
-                    if (applyResultElement.Contains("applysuccess"))
+                    if (confirmed != detailPage)
                     {
-                        result.Success = true;
-                        result.Message = "投递成功";
-
-                     
-                        // 关闭结果页面
-                        await resultPage.CloseAsync();
-
-
+                        try { await confirmed.CloseAsync(); }
+                        catch (PlaywrightException) { /* 关闭标签页不影响已经确认的结果。 */ }
                     }
-                    //// 检查是否有投递限制
-                    //var limitIndicators = new[] { "达到上限", "今日投递已达上限", "投递限制" };
-                    //if (resultText != null && limitIndicators.Any(indicator => resultText.Contains(indicator)))
-                    //{
-                    //    result.Message = "投递限制：今日投递已达上限";
-                    //    _isLimit = true;
-                    //}
-                    //else
-                    //{
-                    //    result.Message = $"投递状态未知，结果文本: {resultText?.Substring(0, Math.Min(100, resultText.Length))}...";
-                    //}
-
-                    //// 关闭结果页面
-                    //await resultPage.CloseAsync();
-                    //await detailPage.BringToFrontAsync();
-
+                    return ApplyResult.CreateSuccess("投递成功");
                 }
-                else
-                {
-                    result.Message = "未找到投递结果元素";
-                    await detailPage.CloseAsync();
-                    // 关闭结果页面
-                    await resultPage.CloseAsync();
-
-                }
-
-
-
+                await Task.Delay(250);
             }
-            else
-            {
-                result.Message = "未找到投递按钮";
-            }
+            result.Message = "51job 投递结果待核实，未读取到成功页。";
+            result.RequiresVerification = true;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -700,11 +671,12 @@ public class Job51Service : BaseJobPlatformService
         catch (Exception ex)
         {
             result.Message = $"投递异常: {ex.Message}";
+            result.RequiresVerification = clickStarted;
             _logger.LogError(ex, "投递职位时发生异常");
         }
 
 
-        return ApplyResult.CreateSuccess();
+        return result;
     }
 
     // 私有辅助方法
