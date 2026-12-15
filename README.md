@@ -1,44 +1,96 @@
 # AI-Jobs-agent
 
-本地 Windows 求职助手。WPF 管理浏览器和登录会话，可以直接接入兼容 OpenAI Chat Completions 的模型生成简历画像、筛选岗位，也可以让外部 AI 通过本机 CLI 使用同一套浏览器操作。
+**给 Codex、豆包加一个求职技能：帮你找岗位、分析值不值得投，并在授权后把投递回执带回来。**
 
-## 两种使用方式
+> 我住番禺，做过 .NET、浏览器自动化和 AI 应用。帮我找通勤合适的岗位，说说我的经验哪里能用上、哪些要求还得问 HR，以及岗位描述里有什么值得留意的地方。先给我一份候选清单。
 
-- **WPF 独立使用**：在界面填写模型端点、模型 ID 和自己的 API Key。上传简历后生成、核对并保存画像，岗位匹配读取已保存的画像。可使用 DeepSeek 等兼容接口，具体模型需支持项目使用的工具调用与 JSON 输出。
-- **外部 AI 使用**：将 [AI Jobs Agent Skill](skills/ai-jobs-agent/SKILL.md) 提供给能在本机运行 PowerShell 的 Agent。CLI 通过 Windows Named Pipe 连接 WPF。浏览器和登录操作支持智联、51JOB 和 BOSS，CLI 岗位搜索和投递当前已接入智联。
+> **版本说明**：从 GitHub 当前的 `main` 构建时，CLI 搜索和投递以智联为主。下文的 51job 列表投递、Greenhouse / Lever 岗位发现和模型配置入库是本地已开发的功能预览，对应代码尚未发布。
 
-## 运行
+## 为什么要接入 AI？
 
-需要 Windows x64 和 .NET 11 SDK。首次构建也会还原独立 CLI 所需的 .NET 8 目标组件，执行 CLI 需要 .NET 8 运行时。
+找工作时，费时间的往往是判断**这份工作值不值得投**。岗位标题看着合适，点进去才发现通勤太远，或者挂着「AI 应用」的名字，主要职责却是售前和驻场。也有些岗位乍看不匹配，只是列了一个你没用过的工具，而你做过类似的项目，能力其实可以迁移。
+
+这个项目把搜索、读取岗位、投递和查询回执做成了 AI 可以调用的工具。Codex 或豆包可以结合你的经历、岗位要求和地点做初筛，解释匹配理由和待核实的地方。你决定投递后，WPF 可以在你的授权范围内执行，并返回平台回执。遇到信息不足的岗位，先列出疑点，供你决定要不要继续了解。
+
+## 为什么开源？
+
+**第一，因为我喜欢做这个。** 我自己在找工作，也喜欢研究怎么让 AI 调用工具、完成真实任务。开源是为了记录我怎么解决自己的问题，也希望有类似需求的人可以用起来，一起把它做得更好。
+
+**第二，因为找工作已经够累了。** 行情不好的时候，HR 的投递箱里堆满了简历，求职者投出去却常常是已读不回。越是这样，越容易花一晚上盲目海投。
+
+我想试试另一种做法：让 AI 先挑出几个值得认真看的岗位，把匹配理由和可能的坑讲清楚。我再花时间了解岗位、准备面试，**把省下来的时间留给学习和做项目**。
+
+## 安装与启动
+
+需要 Windows x64、.NET 11 SDK 和 .NET 8 运行时。.NET 11 用于构建和运行 WPF，.NET 8 运行时用于执行 CLI。
+
+在 PowerShell 中从源码构建：
 
 ```powershell
+git clone https://github.com/oujiangyun/AI-Jobs-agent.git
+cd AI-Jobs-agent
 dotnet build .\MonkeyJob.sln
+powershell -NoProfile -File .\MonkeyJob\bin\Debug\net11.0-windows\playwright.ps1 install chromium
+
 Push-Location .\MonkeyJob\bin\Debug\net11.0-windows
-powershell -NoProfile -File .\playwright.ps1 install chromium
 .\MonkeyJob.exe
 Pop-Location
 ```
 
-首次给豆包或 WorkBuddy 使用时，先启动 WPF，并把完整 Skill 文件夹交给 Agent。Skill 可从运行中的 WPF 定位同一源码目录的 CLI。若采用自定义安装目录，可为当前用户设置 `AI_JOBS_AGENT_CLI`，值为 `resume-cli.cmd` 的完整路径。
+浏览器组件首次安装即可，Playwright 依赖升级后可以重新运行安装命令。打开 WPF 工作台后，选择招聘平台，在浏览器中完成登录。
 
-另开 PowerShell 检查 CLI 是否连到 WPF。
+如果你想**直接用 WPF 做 AI 匹配**，在设置里填写兼容 OpenAI Chat Completions 的模型地址、模型 ID 和 API Key，例如使用 DeepSeek，然后保存配置。导入简历、生成并核对画像后，即可用画像辅助匹配。项目使用工具调用和结构化输出，选择模型时请确认这些能力可用。
+
+模型连接设置保存在本机 SQLite 数据库。数据库结构由程序首次启动时创建，运行时数据库不纳入 Git。简历、登录数据和含密钥的本地备份也应留在本机。
+
+## 怎么给 Codex、豆包等 AI 用？
+
+1. 保持 WPF 运行，并在工作台登录想使用的招聘平台。
+2. 将整个 [`skills/ai-jobs-agent`](skills/ai-jobs-agent) 目录提供给支持 Skill 且能在**当前 Windows 用户会话**运行本机 PowerShell 的 AI。目录里包含 CLI 定位脚本、调用脚本和协议参考。
+3. 让 AI 先检查连接，再给它岗位方向、通勤范围和可参考的简历信息。你可以先要求只搜索和分析，确定候选后再决定是否投递。
+
+另开一个 PowerShell，回到项目根目录，可以先确认 CLI 是否连上 WPF：
 
 ```powershell
 .\resume-cli\resume-cli.cmd capabilities
 .\resume-cli\resume-cli.cmd app status
 ```
 
-默认配置使用 DeepSeek 的 API 地址和 `deepseek-flash` 示例模型。根据账户可用模型填写模型 ID 和 API Key。WPF 运行目录的配置、简历和招聘登录数据应留在本机。
+可以这样给 AI 第一条任务：
 
-## 工程实现
+> 使用 AI Jobs Agent Skill，找广州番禺的 AI 应用开发岗位。结合我的简历列出 3 条值得进一步看的结果，分别说明匹配理由、待核实的要求和通勤信息。先不投递。
 
-- 用保存的简历画像匹配岗位，区分匹配、不匹配、待核实和应停止批次的错误。
-- 智联与 51JOB 的部分页面选择器由 JSON 管理。智联 CLI 入口优先尝试列表右侧面板，无法核验时可在审核前打开独立详情页。
-- 投递支持逐条审核和有时限、次数的自主授权。WPF 读取并保存平台回执，CLI 查询确认结果。回执不明确时禁止自动重试。
+外部 AI 可以自行分析岗位。WPF 的模型配置用于 WPF 内置画像和匹配功能。逐条投递可在 WPF 审核，也可以在 WPF 开启限时、限次数的自主投递授权。智联和 51job 共用授权额度。51job 自主投递前，需要在 WPF 保存附件简历的完整名称。
 
-可从 [CLI 操作指南](AI-CLI-操作指南.md) 查看协议与状态流转。项目采用仓库中的 [许可证](LICENSE)。
-## 作品集说明
+投递后，CLI 可以查看平台回执及数据库写入状态。回执不明确时，流程停止，等待人工核实。
 
-项目实现了两个使用入口。WPF 内置模型负责简历画像和匹配，外部 Agent 通过本地 JSON CLI 驱动同一套网页操作。申请从准备、授权、执行到回执都有状态记录。真实智联验证已覆盖保存会话恢复、自主授权提交和回执回传。列表右侧投递入口已做模拟验证，真实页面仍可能回退到独立 JD。
+## 平台能力
 
-可复用的简历项目描述：构建 Windows 求职 Agent，将简历画像、岗位匹配和浏览器执行分开，通过结构化 CLI 接入桌面 AI，并实现可撤销投递授权、失败状态和平台回执查询。
+| 平台 | 搜索与初筛 | 职位详情 | 投递 |
+| --- | --- | --- | --- |
+| 智联招聘 | 支持城市与区县筛选 | 支持读取 JD | 逐条审核或限时自主授权 |
+| 51job | 按城市搜索，从列表结果按区县初筛 | 工作台可用系统浏览器打开可用链接，支持手动粘贴 JD | 已获得可用岗位 ID 的结果支持列表投递 |
+| BOSS 直聘 | 提供浏览器和登录入口 | — | — |
+| Greenhouse / Lever | CLI 可读取公开 ATS 岗位板，无需启动 WPF | 取决于公开岗位板提供的内容 | — |
+
+51job 的完整 JD 有时需要在普通浏览器完成站点验证。使用列表摘要初筛时，AI 应说明依据，并把只有完整 JD 才能确认的要求列为待核实。
+
+## 技术架构
+
+| 组件 | 技术与职责 |
+| --- | --- |
+| [WPF 工作台](MonkeyJob) | C#、.NET 11、WPF。管理登录、简历画像、投递审核与授权 |
+| [浏览器与业务层](Job) | Microsoft Playwright for .NET 驱动浏览器，平台适配器处理各站的搜索、定位、投递和回执。部分页面定位由 [JSON 选择器](Job/BrowserSelectors) 管理 |
+| [模型调用](Job) | Microsoft Agent Framework 与 OpenAI .NET SDK，用于接入兼容模型，生成简历画像和结构化匹配结果 |
+| [本机存储](Job/Data) | SQLite 保存设置和投递记录。CLI 申请状态由 WPF 的本地工作流维护 |
+| [CLI](resume-cli) 与 [Skill](skills/ai-jobs-agent) | .NET 8 CLI 通过 Windows Named Pipe 调用 WPF。Skill 提供 PowerShell 调用脚本及操作说明 |
+
+想了解请求格式、平台能力检查和申请状态流转，可以读 [CLI 操作指南](AI-CLI-操作指南.md) 和 [Skill 附带的 CLI 参考](skills/ai-jobs-agent/references/cli.md)。
+
+## 参与贡献
+
+欢迎提交 Issue 或 PR。报问题时，带上平台、操作步骤和脱敏后的错误码即可。新增平台可以从浏览器操作接口和平台选择器入手，优先验证目标岗位定位、投递确认及平台回执。
+
+## 许可证
+
+[MIT](LICENSE)
