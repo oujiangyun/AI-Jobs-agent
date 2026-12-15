@@ -12,23 +12,17 @@ namespace MonkeyJob
         {
             try
             {
-                var bossCookiePath = "Data/boss_cookie.json";
                 var zhilianCookiePath = "Data/zhilian_cookie.json";
                 var job51CookiePath = "Data/job51_cookie.json";
 
-                bool hasBossCookie = PlaywrightUtil.IsCookieValid(bossCookiePath);
                 bool hasZhilianCookie = PlaywrightUtil.IsCookieValid(zhilianCookiePath);
                 bool hasJob51Cookie = PlaywrightUtil.IsCookieValid(job51CookiePath);
 
-                if (hasBossCookie || hasZhilianCookie || hasJob51Cookie)
+                if (hasZhilianCookie || hasJob51Cookie)
                 {
                     // Cookie 文件存在时允许启动（平台有效性由运行时再验证）。
                     // 同步 IsLoggedIn，避免取消收尾 finally 将按钮重新禁用。
                     UpdateLoginStatus(true, "Cookie待验证");
-                    if (hasBossCookie)
-                    {
-                        AppendLog("检测到Boss直聘未过期Cookie；是否仍可登录需由平台验证");
-                    }
                     if (hasZhilianCookie)
                     {
                         AppendLog("检测到智联招聘未过期Cookie；是否仍可登录需由平台验证");

@@ -17,7 +17,7 @@ if (args.Length == 1 && args[0] == "capabilities")
         aiInstructions = "../AI-CLI-操作指南.md",
         commands = new[] { "app status", "execute --stdin", "execute --input-file request.json" },
         operations = PipeProtocol.Operations,
-        sources = new[] { "boss", "zhilian", "job51" },
+        sources = new[] { "zhilian", "job51" },
         supportedSourcesByOperation = new { jobsSearch = new[] { "zhilian" }, jobsDetail = new[] { "zhilian" }, applications = new[] { "zhilian" } }
     }, json));
     return 0;
@@ -30,7 +30,7 @@ if (args.Length == 0 || args[0] is "help" or "--help")
         status = "SUCCESS",
         aiInstructions = "../AI-CLI-操作指南.md",
         wpfControl = new[] { "capabilities", "app status", "execute --stdin", "execute --input-file request.json" },
-        legacyStandaloneBrowser = new[] { "browser login", "browser open --url https://example.com", "browser session", "browser snapshot", "jobs search --keyword TEXT --city 广州", "jobs detail --job-id ID", "resume set --file PATH --resume-id default", "resume get --resume-id default", "jobs analyze --job-id ID --file analysis.json" }
+        legacyStandaloneBrowser = new[] { "browser open --url https://example.com", "browser session", "browser snapshot", "resume set --file PATH --resume-id default", "resume get --resume-id default", "jobs analyze --job-id ID --file analysis.json" }
     }, json));
     return 0;
 }
@@ -158,7 +158,7 @@ sealed class Store
 {
     public Dictionary<string, Job> Jobs { get; set; } = new();
     public Dictionary<string, string> Resumes { get; set; } = new();
-    public string PageUrl { get; set; } = "https://www.zhipin.com/";
+    public string PageUrl { get; set; } = "about:blank";
 }
 sealed class Runner(string root, JsonSerializerOptions json, string[] args)
 {
@@ -186,7 +186,7 @@ sealed class Runner(string root, JsonSerializerOptions json, string[] args)
             status = "SUCCESS",
             aiInstructions = "../AI-CLI-操作指南.md",
             wpfControl = new[] { "capabilities", "app status", "execute --stdin", "execute --input-file request.json" },
-            legacyStandaloneBrowser = new[] { "browser login", "browser open --url https://example.com", "browser session", "browser snapshot", "jobs search --keyword TEXT --city 广州", "jobs detail --job-id ID", "resume set --file PATH --resume-id default", "resume get --resume-id default", "jobs analyze --job-id ID --file analysis.json" }
+            legacyStandaloneBrowser = new[] { "browser open --url https://example.com", "browser session", "browser snapshot", "resume set --file PATH --resume-id default", "resume get --resume-id default", "jobs analyze --job-id ID --file analysis.json" }
         };
         if (command == "resume set")
         {
@@ -211,6 +211,15 @@ sealed class Runner(string root, JsonSerializerOptions json, string[] args)
             return new { status = "SUCCESS", job = j };
         }
         if (command is not ("browser login" or "browser open" or "browser session" or "browser snapshot" or "jobs search" or "jobs detail")) throw new CliError("UNKNOWN_COMMAND", "未知命令，请运行 help");
+        // 旧独立 CLI 的登录、搜索和详情绑定到暂未开放的平台。
+        if (command is "browser login" or "jobs search" or "jobs detail")
+            throw new CliError("UNSUPPORTED_SOURCE", "该平台暂未开放，请使用 WPF 的智联或 51job 入口。");
+        var candidateUrl = command == "browser open" ? Option("url", "") : data.PageUrl;
+        if (Uri.TryCreate(candidateUrl, UriKind.Absolute, out var candidate)
+            && (candidate.Host.Equals("zhipin.com", StringComparison.OrdinalIgnoreCase)
+                || candidate.Host.EndsWith(".zhipin.com", StringComparison.OrdinalIgnoreCase)))
+            throw new CliError("UNSUPPORTED_SOURCE", "该平台暂未开放。");
+
         Job? target = command == "jobs detail" ? GetJob() : null;
         using var pw = await Playwright.CreateAsync();
         await using var context = await pw.Chromium.LaunchPersistentContextAsync(Path.Combine(root, "browser"), new() { Headless = false });

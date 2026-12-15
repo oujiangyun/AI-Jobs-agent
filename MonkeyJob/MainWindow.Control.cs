@@ -139,7 +139,7 @@ namespace MonkeyJob
                     case "app.capabilities":
                         return Reply("SUCCESS", new { operations = PipeProtocol.Operations,
                             schemaVersion = PipeProtocol.SchemaVersion,
-                            platforms = new[] { "boss", "zhilian", "job51" }.Select(sourceId =>
+                            platforms = new[] { "zhilian", "job51" }.Select(sourceId =>
                             {
                                 var browser = ResolveBrowserOperations(sourceId);
                                 return new
@@ -158,7 +158,7 @@ namespace MonkeyJob
                         var page = TryGetCurrentBrowserPage();
                         var sourceId = ReadString(arguments, "sourceId") ?? "zhilian";
                         if (!TryResolvePlatform(sourceId, out var platform))
-                            return Fail("UNSUPPORTED_SOURCE", "sourceId 仅支持 boss、zhilian、job51。");
+                            return Fail("UNSUPPORTED_SOURCE", "sourceId 仅支持 zhilian、job51。");
                         AutonomousApplyGrant? grant;
                         lock (_autonomousApplyLock) grant = GetActiveAutonomousApplyGrant();
                         // 健康检查只读当前 WPF 页面和本地状态，不打开浏览器或改变筛选。
@@ -192,7 +192,7 @@ namespace MonkeyJob
                             browser = await GetBrowserWindowStatus(),
                             busy = false,
                             autonomousApply = new { active = activeGrant != null, sourceId = "zhilian", remaining = activeGrant?.Remaining ?? 0, expiresAt = activeGrant?.ExpiresAt },
-                            sources = new[] { "boss", "zhilian", "job51" }
+                            sources = new[] { "zhilian", "job51" }
                         }, null, "browser.status", "browser.window.status", "auth.status", "auth.login.start", "jobs.search", "jobs.detail", "jobs.match", "application.decide", "application.prepare", "application.status");
 
                     case "browser.status":
@@ -222,7 +222,7 @@ namespace MonkeyJob
                         var sourceId = ReadString(arguments, "sourceId")?.ToLowerInvariant();
                         var url = ReadString(arguments, "url");
                         if (!TryResolvePlatform(sourceId, out var platform))
-                            return Fail("UNSUPPORTED_SOURCE", "sourceId 仅支持 boss、zhilian、job51。");
+                            return Fail("UNSUPPORTED_SOURCE", "sourceId 仅支持 zhilian、job51。");
                         if (url != null && (!Uri.TryCreate(url, UriKind.Absolute, out var requestedUri) ||
                             requestedUri.Scheme != Uri.UriSchemeHttps || !IsPlatformHost(platform.Host, requestedUri.Host)))
                             return Fail("INVALID_URL", "url 必须是该招聘来源的 HTTPS 页面。");
@@ -1294,7 +1294,7 @@ namespace MonkeyJob
                     case "auth.status":
                     {
                         var sourceId = ReadString(arguments, "sourceId")?.ToLowerInvariant();
-                        if (!TryResolvePlatform(sourceId, out var platform)) return Fail("UNSUPPORTED_SOURCE", "sourceId 仅支持 boss、zhilian、job51。");
+                        if (!TryResolvePlatform(sourceId, out var platform)) return Fail("UNSUPPORTED_SOURCE", "sourceId 仅支持 zhilian、job51。");
                         // 本地会话可尝试恢复，已登录状态仍需当前平台页面的证据。
                         var hasSavedSession = PlaywrightUtil.IsCookieValid(platform.CookiePath);
                         var page = TryGetCurrentBrowserPage();
@@ -1309,7 +1309,7 @@ namespace MonkeyJob
                     case "auth.login.start":
                     {
                         var sourceId = ReadString(arguments, "sourceId")?.ToLowerInvariant();
-                        if (!TryResolvePlatform(sourceId, out var platform)) return Fail("UNSUPPORTED_SOURCE", "sourceId 仅支持 boss、zhilian、job51。");
+                        if (!TryResolvePlatform(sourceId, out var platform)) return Fail("UNSUPPORTED_SOURCE", "sourceId 仅支持 zhilian、job51。");
                         // 优先复用当前页面已验证的会话，避免把已登录用户带回登录页。
                         var currentPage = TryGetCurrentBrowserPage();
                         if (currentPage != null && await GetAuthStateAsync(currentPage, platform) == "AUTHENTICATED")
@@ -1441,7 +1441,6 @@ namespace MonkeyJob
 
         private static IJobPlatformBrowserOperations? ResolveBrowserOperations(string? sourceId) => sourceId switch
         {
-            "boss" => BossService.Browser,
             "zhilian" => ZhilianService.Browser,
             "job51" => Job51Service.Browser,
             _ => null
@@ -1461,8 +1460,7 @@ namespace MonkeyJob
             actualHost.EndsWith("." + expectedHost, StringComparison.OrdinalIgnoreCase);
 
         private static string GetSourceId(string url) =>
-            Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.Host.EndsWith("zhipin.com", StringComparison.OrdinalIgnoreCase) ? "boss" :
-            Uri.TryCreate(url, UriKind.Absolute, out uri) && uri.Host.EndsWith("zhaopin.com", StringComparison.OrdinalIgnoreCase) ? "zhilian" :
+            Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.Host.EndsWith("zhaopin.com", StringComparison.OrdinalIgnoreCase) ? "zhilian" :
             Uri.TryCreate(url, UriKind.Absolute, out uri) && uri.Host.EndsWith("51job.com", StringComparison.OrdinalIgnoreCase) ? "job51" : "unknown";
 
         private static string? SafePageUrl(string url) => Uri.TryCreate(url, UriKind.Absolute, out var uri) &&

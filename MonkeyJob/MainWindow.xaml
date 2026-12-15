@@ -171,9 +171,9 @@
                                     <StackPanel Orientation="Horizontal" Margin="0,8">
                                         <TextBlock Text="选择平台" Style="{StaticResource ModernLabel}" Width="100"/>
                                         <StackPanel Orientation="Horizontal">
-                                            <RadioButton x:Name="rbBoss" Content="Boss直聘" IsChecked="True" GroupName="Platform" 
+                                            <RadioButton x:Name="rbBoss" Content="Boss直聘" Visibility="Collapsed" GroupName="Platform"
                                                        Margin="0,0,20,0" FontSize="13" Foreground="#495057"/>
-                                            <RadioButton x:Name="rbZhilian" Content="智联招聘" GroupName="Platform" 
+                                            <RadioButton x:Name="rbZhilian" Content="智联招聘" IsChecked="True" GroupName="Platform"
                                                        Margin="0,0,20,0" FontSize="13" Foreground="#495057"/>
                                             <RadioButton x:Name="rbJob51" Content="前程无忧" GroupName="Platform" 
                                                        Margin="0,0,20,0" FontSize="13" Foreground="#495057"/>
@@ -256,7 +256,7 @@
                             </StackPanel>
                         </Border>
 
-                        <Button x:Name="btnLogin" Content="🔐 登录Boss直聘" Style="{StaticResource ModernButton}" 
+                        <Button x:Name="btnLogin" Visibility="Collapsed" Content="🔐 登录Boss直聘" Style="{StaticResource ModernButton}"
                                Height="45" Margin="0,0,0,10" Click="btnLogin_Click" FontSize="14"/>
                         <Button x:Name="btnLoginZhilian" Content="🔐 登录智联招聘" Style="{StaticResource ModernButton}" 
                                Height="45" Margin="0,0,0,10" Click="btnLoginZhilian_Click" FontSize="14"/>
@@ -296,13 +296,13 @@
                     <GroupBox Grid.Row="0" Header="📊 数据统计概览" Style="{StaticResource ModernGroupBox}">
                         <Grid Margin="15">
                             <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="0"/>
                                 <ColumnDefinition Width="*"/>
                                 <ColumnDefinition Width="*"/>
                             </Grid.ColumnDefinitions>
 
-                            <!-- Boss直聘统计 -->
-                            <Border Grid.Column="0" Background="#E8F5E8" BorderThickness="1" BorderBrush="#28A745" 
+                            <!-- Boss直聘统计暂不展示，保留历史数据。 -->
+                            <Border Grid.Column="0" Visibility="Collapsed" Background="#E8F5E8" BorderThickness="1" BorderBrush="#28A745"
                                     Padding="15" CornerRadius="8" Margin="0,0,10,0">
                                 <StackPanel>
                                     <TextBlock Text="Boss直聘" FontSize="14" FontWeight="Bold" Foreground="#155724" TextAlignment="Center"/>

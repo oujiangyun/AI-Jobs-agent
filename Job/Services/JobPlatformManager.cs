@@ -345,7 +345,7 @@ public class JobPlatformManager : IJobPlatformManager
     public List<string> GetEnabledPlatforms()
     {
         // 默认启用所有重构后的平台
-        return new List<string> { "boss", "zhilian", "job51" };
+        return new List<string> { "zhilian", "job51" };
     }
 
     public IJobPlatformService? GetPlatformService(string platformName)
@@ -372,8 +372,6 @@ public class JobPlatformManager : IJobPlatformManager
         return new Dictionary<string, Func<IJobPlatformService>>(StringComparer.OrdinalIgnoreCase)
         {
             // 重构后的服务
-            ["boss"] = () => _serviceProvider.GetService(typeof(BossService)) as IJobPlatformService
-                ?? throw new InvalidOperationException("BossService not registered"),
 
             ["zhilian"] = () => _serviceProvider.GetService(typeof(ZhilianService)) as IJobPlatformService
                 ?? throw new InvalidOperationException("ZhilianService not registered"),

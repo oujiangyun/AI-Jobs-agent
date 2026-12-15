@@ -434,8 +434,6 @@ namespace MonkeyJob
         {
             var platforms = new List<string>();
 
-            if (rbBoss.IsChecked == true)
-                platforms.Add("boss");
             if (rbZhilian.IsChecked == true)
                 platforms.Add("zhilian");
             if (rbJob51.IsChecked == true)
@@ -677,14 +675,14 @@ namespace MonkeyJob
                 var combo = FindName("cmbPlatformSelect") as System.Windows.Controls.ComboBox;
                 if (combo?.SelectedItem is System.Windows.Controls.ComboBoxItem item)
                 {
-                    return item.Content?.ToString() ?? "Boss直聘";
+                    return item.Content?.ToString() ?? "智联招聘";
                 }
 
-                return "Boss直聘";
+                return "智联招聘";
             }
             catch
             {
-                return "Boss直聘";
+                return "智联招聘";
             }
         }
 
