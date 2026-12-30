@@ -12,3 +12,7 @@ artifacts/
 !/Job/Data/*.cs
 .env
 *.log
+
+# 扩展打包产物与签名私钥（不得入库）
+*.crx
+*.pem

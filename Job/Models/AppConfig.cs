@@ -31,6 +31,19 @@ public class AppConfig
 
 public class Job51Config
 {
+    // 附件设置由数据库提供，空白时由用户手选。
+    [JsonIgnore]
+    public string PreferredAttachmentName { get; set; } = "";
+
+    // 旧版 appsettings.json 仍可读取，保存时不再写回附件名称。
+    [JsonPropertyName("PreferredAttachmentName")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? LegacyPreferredAttachmentName
+    {
+        get => null;
+        set => PreferredAttachmentName = value ?? "";
+    }
+
     [JsonPropertyName("JobArea")]
     public string JobArea { get; set; }
 
@@ -95,17 +108,35 @@ public class ZhilianConfig
 
 public class AIConfig
 {
-    [JsonPropertyName("BaseUrl")]
+    [JsonIgnore]
     public string? BaseUrl { get; set; }
 
-    [JsonPropertyName("ApiKey")]
+    // 兼容读取旧配置，保存时只写入数据库。
+    [JsonPropertyName("BaseUrl")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? LegacyBaseUrl
+    {
+        get => null;
+        set => BaseUrl = value;
+    }
+
+    [JsonIgnore]
     public string? ApiKey { get; set; }
 
-    [JsonPropertyName("Model")]
+    [JsonIgnore]
     public string? Model { get; set; }
 
+    // 兼容读取旧配置，保存时只写入数据库。
+    [JsonPropertyName("Model")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? LegacyModel
+    {
+        get => null;
+        set => Model = value;
+    }
+
     [JsonPropertyName("Introduce")]
-    public string Introduce { get; set; } = string.Empty;
+    public string Introduce { get; set; } = "我熟练使用 C# / Python / Golang 进行全栈开发，当前主攻 AI 应用落地；17 年电商 SaaS 背景，擅长C#、 Python Flask、Golang Gin、.NET8 后端及 React / Vue 前端。数据库层面熟练使用 MySQL、PostgreSQL、Redis，并掌握 C# ORM（EF Core / SqlSugar）Docker 容器化与 Hangfire 定时队列。近期方向：LLM Agent（LangChain + RAG）开发与部署。同时拥有 Telegram Bot以及小程序开发经验，可独立承担远程全栈 AI 产品迭代,但是英语、粤语是我的弱项";
 
     [JsonPropertyName("Prompt")]
     public string Prompt { get; set; } 

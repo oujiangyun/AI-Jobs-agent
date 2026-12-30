@@ -25,6 +25,34 @@ public class SQLiteRepository : IDisposable
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
     }
 
+    public async Task<string?> GetSettingAsync(string key)
+    {
+        using var connection = _context.CreateConnection();
+        using var command = connection.CreateCommand();
+        command.CommandText = "SELECT SettingValue FROM AppSettings WHERE SettingKey = @key;";
+        command.Parameters.AddWithValue("@key", key);
+        return await command.ExecuteScalarAsync() as string;
+    }
+
+    public async Task SaveSettingAsync(string key, string value, bool overwrite = true)
+    {
+        using var connection = _context.CreateConnection();
+        using var command = connection.CreateCommand();
+        // 首次迁移只补缺失记录，避免覆盖另一个窗口已经写入的设置。
+        command.CommandText = overwrite
+            ? """
+                INSERT INTO AppSettings (SettingKey, SettingValue) VALUES (@key, @value)
+                ON CONFLICT (SettingKey) DO UPDATE SET SettingValue = excluded.SettingValue;
+                """
+            : """
+                INSERT INTO AppSettings (SettingKey, SettingValue) VALUES (@key, @value)
+                ON CONFLICT (SettingKey) DO NOTHING;
+                """;
+        command.Parameters.AddWithValue("@key", key);
+        command.Parameters.AddWithValue("@value", value);
+        await command.ExecuteNonQueryAsync();
+    }
+
     #region 平台管理
 
     /// <summary>

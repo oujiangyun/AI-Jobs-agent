@@ -19,7 +19,7 @@ public static class SearchSelectors
             : throw new InvalidDataException($"Missing login selector for {platform}.");
     }
 
-    private static JsonElement LoadSection(string platform, string section)
+    internal static JsonElement LoadSection(string platform, string section)
     {
         var path = Path.Combine(AppContext.BaseDirectory, "BrowserSelectors", platform + ".json");
         using var document = JsonDocument.Parse(File.ReadAllText(path));

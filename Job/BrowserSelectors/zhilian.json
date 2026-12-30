@@ -18,6 +18,11 @@
   "search": {
     "resultContainer": ".job-list-panel",
     "resultItem": ".job-card",
+    "detailPanel": {
+      "title": ".job-detail-summary__title-text, .job-detail-summary__title, h1.summary-plane__title, h3.summary-plane__title",
+      "description": ".job-description__content",
+      "link": "a[href*='/jobdetail/'],a[href*='/job_detail/']"
+    },
     "fallbackResultItem": "a[href*='/jobdetail/'],a[href*='/job_detail/']",
     "fields": {
       "title": [

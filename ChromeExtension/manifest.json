@@ -1,0 +1,10 @@
+{
+  "manifest_version": 3,
+  "name": "AI Jobs Agent · 鱼泡 / BOSS直聘",
+  "version": "0.8.0",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAtqlOLefc8UQpBDxK5c23CYMRpa7kqWRcA5nfbkcGU9khONrgSjxH1uNyN7bQYvPjr/unVJFfJ1qwg3Rw7GaoUvMCVIMLEOJJ/SbuAJTjhilrQkKoRFsVB1IpixDiDJNTdZkkVdzY/KLCE1ow/kMdjdybqAe2SV4buWmecW3e+7TqUHTEE0ZGn0xhpsuJR7ROawJSxvoj5sxSkbR7GCPHjUO/sFM87AHOMgzWavcZKpo39/PvJxEVNVQqV0NR3Ayq/Vsujs6Pwa9y8YcgOFGyjvS7gvs8N8t/xK3iBvXVZ0b7aSm6rNvxDny6Tq53Y5egl8KmgRdm2lPUCNjUnNj3HQIDAQAB",
+  "permissions": ["scripting"],
+  "host_permissions": ["https://www.yupao.com/*", "https://www.zhipin.com/*"],
+  "background": { "service_worker": "worker.js" },
+  "action": { "default_title": "连接 AI Jobs Agent" }
+}

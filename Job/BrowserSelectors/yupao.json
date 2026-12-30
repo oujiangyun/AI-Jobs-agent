@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 1,
+  "version": "1.0.0",
+  "platform": "yupao",
+  "search": {
+    "input": "input[placeholder*='搜索职位']",
+    "button": "button, [role='button'], span, div",
+    "links": "a[href*='/zhaogong/']",
+    "title": "h2, h3, [class*='title'], [class*='name']",
+    "company": "a[href*='/gongsi/'], a[href*='/company/'], a[href*='/qiye/'], [class*='company']",
+    "location": "[class*='location'], [class*='address'], [class*='area']",
+    "salary": "[class*='salary'], [class*='price'], [class*='wage']"
+  },
+  "detail": {
+    "title": "h1",
+    "heading": "职位详情",
+    "end": "职位总结",
+    "company": "a[href*='/gongsi/'], a[href*='/company/'], a[href*='/qiye/']",
+    "locationLabel": "工作地点",
+    "salaryLabel": "薪资报酬"
+  },
+  "application": {
+    "controls": "button, [role='button'], a, span, div",
+    "composer": "textarea, [contenteditable='true']",
+    "resume": ["发送简历"],
+    "greeting": ["免费聊"],
+    "chatResume": "发简历",
+    "chatSend": "发送",
+    "chatJob": "查看职位",
+    "attachmentReceipt": "你的附件简历已经发送给老板",
+    "messageStates": ["已读", "送达"]
+  },
+  "login": {
+    "authenticatedIndicator": "a:has-text('我的简历'), a:has-text('个人中心'), [class*='user-name'], [class*='userName'], :text-is('退出登录')",
+    "unauthenticatedIndicator": "button:has-text('登录丨注册'), button:has-text('登录/注册'), a:has-text('登录丨注册'), a:has-text('登录/注册')"
+  }
+}

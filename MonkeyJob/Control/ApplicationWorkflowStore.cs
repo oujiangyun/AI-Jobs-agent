@@ -29,6 +29,11 @@ internal sealed class ApplicationWorkflowStore
             IsHealthy = false;
         }
         var recovered = false;
+        foreach (var pending in _state.Applications.Values.Where(x => x.SourceId == "yupao" && x.State == "WAITING_CONFIRM"))
+        {
+            pending.State = "CANCELLED";
+            recovered = true;
+        }
         foreach (var application in _state.Applications.Values.Where(x => x.State == "SUBMITTING"))
         {
             application.State = "SUBMISSION_UNCERTAIN";
@@ -101,16 +106,17 @@ internal sealed class ApplicationWorkflowStore
             .OrderByDescending(x => x.CreatedAt).FirstOrDefault();
     }
 
-    public StoredApplication? FindLatestApplication(string jobId)
+    public StoredApplication? FindLatestApplication(string jobId, string? action = null)
     {
         lock (_gate) return _state.Applications.Values
-            .Where(x => x.JobId == jobId)
+            .Where(x => x.JobId == jobId && (action == null || x.Action == action))
             .OrderByDescending(x => x.CreatedAt).FirstOrDefault();
     }
 
-    public bool IsRecordedSubmitted(string jobId)
+    public bool IsRecordedSubmitted(string jobId, string? action = null)
     {
-        lock (_gate) return _state.Applications.Values.Any(x => x.JobId == jobId && x.State is "SUBMITTED" or "SUBMITTED_UNRECORDED");
+        lock (_gate) return _state.Applications.Values.Any(x => x.JobId == jobId && (action == null || x.Action == action)
+            && x.State is "SUBMITTED" or "SUBMITTED_UNRECORDED");
     }
 
     // 只有已确认且带证据的回执可以补写到 WPF 的投递历史。
@@ -183,8 +189,12 @@ internal sealed class StoredApplication
     // 绑定当前 WPF 实例中的临时授权，重启后不可沿用。
     public string? AutonomousGrantId { get; set; }
     public string PreparedPageTitle { get; set; } = "";
+    public string PreparedCompany { get; set; } = "";
     public string PreparedButtonText { get; set; } = "";
+    // 审核时记录附件名称，后续改设置仅影响新申请。
+    public string? PreparedAttachmentName { get; set; }
     public string PreparedPageText { get; set; } = "";
+    public string? Greeting { get; set; }
     public DateTimeOffset CreatedAt { get; set; }
     public DateTimeOffset ExpiresAt { get; set; }
     public DateTimeOffset? ApprovedAt { get; set; }

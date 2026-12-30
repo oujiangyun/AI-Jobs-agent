@@ -36,7 +36,7 @@ WPF 控制端请求示例（UTF-8 文件）：
 
 ## WPF 岗位与投递流程
 
-`execute` 接收 UTF-8 JSON，操作名和参数以 `capabilities` 与 AI 操作指南为准。`browser.window.status` 是只读接口，会检查当前 WPF 子进程树里的 Chromium 进程/窗口，并分别返回 `windowOpen`、`browserProcessRunning`、`playwrightConnected`、`pageOpen`、`browserReady` 和标签页数量；不会启动或关闭浏览器。若窗口还开着但 `browserReady=false`，说明页面控制对象不可用，AI 应暂停并报告，不要重复打开浏览器。`auth.status` 没有可检查页面时返回 `BROWSER_NOT_READY`，不能把它误认为 `NEEDS_LOGIN`。岗位流程是 `jobs.search` → AI 分析 → `application.decide` → `jobs.detail` → `application.prepare` → 用户在 WPF 确认 → `application.status` → `application.submit` → `application.status`。`decision=apply` 只代表继续准备，不代表用户批准投递。搜索返回稳定 `jobId`。投递 V1 只接智联，并使用智联账号当前默认在线简历；本地简历文件尚未自动上传或绑定到智联在线简历。
+`execute` 接收 UTF-8 JSON，操作名和参数以 `capabilities` 与 AI 操作指南为准。`browser.window.status` 是只读接口，会检查当前 WPF 子进程树里的 Chromium 进程/窗口，并分别返回 `windowOpen`、`browserProcessRunning`、`playwrightConnected`、`pageOpen`、`browserReady` 和标签页数量；不会启动或关闭浏览器。若窗口还开着但 `browserReady=false`，说明页面控制对象不可用，AI 应暂停并报告，不要重复打开浏览器。`auth.status` 没有可检查页面时返回 `BROWSER_NOT_READY`，不能把它误认为 `NEEDS_LOGIN`。岗位流程是 `jobs.search` → AI 分析 → `application.decide` → `jobs.detail` → `application.prepare` → 用户在 WPF 确认 → `application.status` → `application.submit` → `application.status`。`decision=apply` 只代表继续准备，不代表用户批准投递。搜索返回稳定 `jobId`。岗位搜索/投递 V1 目前只接智联，并使用智联账号当前默认在线简历；本地简历文件尚未自动上传或绑定到智联在线简历。鱼泡通过 Chrome 扩展搜索和读取 JD，安装方式见 AI 操作指南。
 
 WPF 控制模式会复用 WPF 当前浏览器和登录态。不要将独立 Playwright 浏览器当作 WPF 会话。
 

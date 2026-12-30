@@ -8,6 +8,7 @@
 
 - **WPF 控制模式（优先）**：`app status` 与 `execute` 通过 Windows Named Pipe 调用当前用户运行的 WPF。浏览器、登录态和页面都属于 WPF。
 - **独立浏览器旧模式**：`browser login/open/session/snapshot` 及原岗位/投递命令由 CLI 自己启动 Playwright 浏览器；它与 WPF 不是同一个浏览器，也不共享 WPF 登录态。
+- **公开 ATS 发现（离线）**：`jobs discover` 直接走 HTTP 拉取 Greenhouse / Lever 的公开岗位板，不需要 WPF、不打开浏览器、不需要登录态；它只产出岗位线索，没有投递能力。
 
 开始前运行：
 
@@ -77,9 +78,55 @@ $cli = ".\resume-cli.cmd"
 
 关键字段：`windowOpen` 表示 WPF 子进程树中是否有可见 Chromium 窗口，`playwrightConnected` 表示自动化控制连接是否正常，`pageOpen` / `pageCount` 表示当前运行时可枚举的标签页，`browserReady` 表示 CLI 当前主页面可操作。若窗口开着而 `browserReady=false`，不要重复启动浏览器；页面控制需人工检查或恢复。
 
-登录和浏览器操作支持来源：`zhilian`、`job51`。岗位搜索、详情和申请工作流当前只接入 `zhilian`；智联搜索支持传入 `location: {"city":"广州","district":"番禺"}`，区县可省略。WPF 负责打开地区弹窗、操作并核验选择，返回 `actualLocation`；无法核验时返回 `LOCATION_NOT_CONFIRMED`，并指出阶段。旧 `city` 参数继续兼容，不能与 `location` 同时传。两者都省略时沿用当前页面地区。每次默认最多返回 15 条（上限 30）。搜索通过智联当前页面表单发起：接受 `/sou/` 搜索路由，或智联在 `/jobs/` 页面内更新且可核验的岗位卡片集合；后一种情况还要求搜索词仍在搜索框中，并逐条核验关键词和岗位城市。只有获得可识别的智联岗位详情链接才会返回和保存岗位 ID。若页面未变化、卡片/城市无法核验或平台要求验证，会返回 `NEEDS_HUMAN`，不会把首页推荐误报为搜索结果。搜索不会投递。投递 V1 使用智联账号当前默认在线简历，不会上传 CLI 本地简历文件。显式 `browser.open.url` 必须是支持平台的 HTTPS 地址。遇到 `UNSUPPORTED_SOURCE`、`UNSUPPORTED_CITY`、`UNSUPPORTED_ACTION` 或参数校验失败时，读取错误并停止，不要尝试未声明的接口。
+登录和浏览器操作支持来源：`zhilian`、`job51`、`yupao`、`boss`。鱼泡和 BOSS 直聘通过 Chrome 扩展搜索、读取 JD 和发起沟通，详见下节。智联搜索支持传入 `location: {"city":"广州","district":"番禺"}`，区县可省略。WPF 负责打开地区弹窗、操作并核验选择，返回 `actualLocation`；无法核验时返回 `LOCATION_NOT_CONFIRMED`，并指出阶段。旧 `city` 参数继续兼容，不能与 `location` 同时传。两者都省略时沿用当前页面地区。每次默认最多返回 15 条（上限 30）。搜索通过智联当前页面表单发起：接受 `/sou/` 搜索路由，或智联在 `/jobs/` 页面内更新且可核验的岗位卡片集合；后一种情况还要求搜索词仍在搜索框中，并逐条核验关键词和岗位城市。只有获得可识别的智联岗位详情链接才会返回和保存岗位 ID。若页面未变化、卡片/城市无法核验或平台要求验证，会返回 `NEEDS_HUMAN`，不会把首页推荐误报为搜索结果。搜索不会投递。投递 V1 使用智联账号当前默认在线简历，不会上传 CLI 本地简历文件。显式 `browser.open.url` 必须是支持平台的 HTTPS 地址。遇到 `UNSUPPORTED_SOURCE`、`UNSUPPORTED_CITY`、`UNSUPPORTED_ACTION` 或参数校验失败时，读取错误并停止，不要尝试未声明的接口。
 
 外部 AI 默认根据用户授权提供的简历信息和 JD 自行判断，再通过 `application.decide` 保存结论和理由。WPF 可以独立使用自己的画像和模型进行匹配。
+
+## 鱼泡 / BOSS 直聘 Chrome 扩展
+
+启动新版 WPF，在普通 Chrome 的 `chrome://extensions/` 开启开发者模式，加载项目下的 `ChromeExtension` 目录。已安装时点击扩展的刷新按钮，确认版本为 0.8.0。打开鱼泡首页（`https://www.yupao.com/`）或 BOSS 直聘（`https://www.zhipin.com/`），点击扩展图标，等待 OK。同一个扩展按当前站点连接本机 WebSocket：鱼泡为 `ws://127.0.0.1:39751/yupao`，BOSS 直聘为 `ws://127.0.0.1:39751/boss`，两条通道互不影响。
+
+- `auth.status` 传入 `{"sourceId":"yupao"}` 或 `{"sourceId":"boss"}`。`chromeConnected` 表示扩展已连接，登录状态由用户在 Chrome 中确认。两个平台都使用独立于 WPF Chromium 的 Chrome 标签页。
+- `jobs.search` 传入 `{"sourceId":"yupao","keyword":"AI","maxResults":5}`，BOSS 直聘把 `sourceId` 换成 `boss`。可选的 `city` 只过滤当前列表，地区由用户在对应网站页面设置。BOSS 直聘搜索结果只接受 `/job_detail/{id}.html` 链接。
+- `jobs.detail` 传入搜索返回的 `jobId`，在新标签页核对职位标题和 JD。可继续使用 `jobs.match`。
+- 工作台“匹配本页并准备招呼”逐份读取搜索结果的 JD，结合已保存的简历画像、岗位要求和排除条件分析。跳过黑名单、已跳过、已登记招呼语或有未完成申请的岗位。鱼泡 `jobs.match` 的 `fitLevel` 为 3 表示主要任务和关键要求均有直接经历支持，2 表示有部分直接经历，1 表示主要依靠可迁移能力。只有唯一最高级别的 `Matched` 岗位会自动进入招呼语审核。同级时由用户选择岗位。
+- CLI 可使用 `application.decide` 准备审核，例如 `{"jobId":"yupao_...","decision":"apply","prepare":true,"action":"send_greeting","greeting":"我有 12 年以上软件产品研发和交付经验，独立开发过多 Agent 小说创作引擎，用 Python 和 FastAPI 串联大纲、章节生成和一致性检查，并加入结果校验与失败重试。这套经验可以用于贵团队的企业智能体工作流开发。"}`。智能体根据已核验的 JD 和用户授权的经历写一段给 HR 的岗位自我介绍。围绕一项核心任务，写清候选人做过的项目、本人贡献和可核实的结果，点明能承担的工作。避免套话、例行提问和虚构经历。示例须按实际经历改写。鱼泡的 application.decide（prepare=true）和 application.prepare 在 action=send_greeting 时均要求 greeting 为非空单行文字，最多 300 字。缺失或格式错误返回 INVALID_GREETING。成功时检查 data.draftReady=true。工作台可手动填写。用户在 WPF 核对、编辑招呼语，亲自点击“确认免费聊并发送给 HR”后，软件打开岗位、复核 JD、点击“免费聊”并在核实会话后填入和发送。该入口可能发出默认消息，发现已有发出消息时暂停。用户也可选择“手动处理：复制招呼语并打开岗位”，在对应会话核对并填入后亲自点击“确认发送给 HR”。
+- 发送前核对当前会话、公司、岗位、原标签页和输入框内容。明确的同文送达或已读状态会登记成功。超时或连接中断时，按 `application.status` 查询 `SUBMISSION_UNCERTAIN`，禁止重发。在工作台选中该岗位，点击“核对待确认的招呼语”，核实后登记。简历使用 `send_resume`，仍由用户手动发送并单独登记。
+- 审核窗的“核对当前鱼泡页面的入口和回执”只读连接扩展的 Chrome 窗口当前标签。岗位页核对链接、标题、公司和 JD，显示“免费聊”或“发送简历”等入口。会话页先核对公司和职位，检查是否有与草稿完全一致的消息及相邻的“已读”或“送达”。用户须核实该消息属于本次发送。历史附件简历提示仅供参考。核对结果不会触发发送或登记，`application.submit` 对鱼泡返回 `MANUAL_ACTION_REQUIRED`。
+- BOSS 直聘（`sourceId=boss`）复用同一套审核链路，差异是：搜索、详情和投递准备都通过 `BrowserSelectors/boss.json` 的规则在 Chrome 中读取，岗位详情只接受 `https://www.zhipin.com/job_detail/{id}.html`；岗位页入口为“立即沟通”，点击后同一标签页进入 `/web/geek/chat` 会话。扩展先核对会话里的职位卡片链接、公司和岗位，再填入招呼语并点击“发送”，只有同文消息出现在会话且输入框已清空时才登记为“已发送”。`application.submit` 同样返回 `MANUAL_ACTION_REQUIRED`。
+
+## 非平台来源：公开 ATS 发现
+
+很多公司不在智联/BOSS 上发布岗位，而是把岗位挂在自有 ATS 上。这部分用离线命令发现，不经过 WPF：
+
+```powershell
+& $cli jobs discover --source greenhouse --board gitlab --limit 10
+& $cli jobs discover --source lever --board leverdemo --limit 5 --full
+& $cli jobs discover --source greenhouse --board gitlab,hashicorp --max-age-days 30 --out .\leads.json
+```
+
+| 参数 | 说明 |
+|---|---|
+| `--source` | `greenhouse` 或 `lever`，当前只支持这两家 |
+| `--board` / `--boards` | board 标识，来自 URL：`boards.greenhouse.io/{token}`、`jobs.lever.co/{token}`；可用逗号一次拉多个 |
+| `--limit` | 标准输出返回多少条，默认 10，上限 200 |
+| `--max-age-days` | 只保留最近 N 天的岗位；没有发布时间的岗位会保留并在 `warnings` 里计数 |
+| `--full` | 在标准输出里带上 JD 正文（每条最多 6000 字）。默认只给 `descriptionChars` |
+| `--out` | 把全部结果（含完整 JD）写成 JSON 文件，标准输出仍只给摘要 |
+
+返回里几个容易误读的字段：
+
+- `fingerprint`：`公司 + 标题 + 地点` 的稳定指纹，跨轮去重用。`duplicatesCollapsed` 是按它合并掉的条数，`totalFound` 是合并前的原始条数。
+- `timestampKind`：`created` 表示 `postedAt` 是真实发布时间；`updated` 表示来源只给了更新时间（Greenhouse 就是这种），此时 `postedAt` 不能当作“新发布”的证据。
+- `contentHash`：同一岗位改过 JD 时才会变化，不参与去重。
+- `failures`：某一块 board 抓取失败（`BOARD_NOT_FOUND`、`RATE_LIMITED`、`TIMEOUT` 等），其余 board 的结果仍会返回。
+
+使用规则：
+
+1. **发现不等于投递。** 这些岗位没有接入 `application.*` 工作流，AI 不得声称“已投递”，也不得用平台投递接口去套 ATS 岗位。
+2. **先核验再推荐。** 对用户而言，`postedAt` 不可靠或缺失、`location` 与用户意向不符、JD 已明显过期的，先说明而不是直接推荐。
+3. **控制频率。** 一次一个 board，串行拉取；遇到 `RATE_LIMITED` 按 `retryAfterSeconds` 等待，不要并发轰炸。
+4. **合规。** 尊重目标站点 `robots.txt` 与使用条款；聚合类站点（如 RemoteOK）要求带链接回链，转载岗位信息时署名来源。
 
 ## 耗时诊断
 

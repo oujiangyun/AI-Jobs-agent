@@ -94,6 +94,15 @@ public class DatabaseContext : IDisposable
             using var command = connection.CreateCommand();
             command.Transaction = transaction;
 
+            // 用户设置与现有数据库一起保存，升级旧库时自动创建。
+            command.CommandText = """
+                CREATE TABLE IF NOT EXISTS AppSettings (
+                    SettingKey TEXT PRIMARY KEY NOT NULL,
+                    SettingValue TEXT NOT NULL
+                );
+                """;
+            command.ExecuteNonQuery();
+
             // 创建平台表
             command.CommandText = @"
                 CREATE TABLE IF NOT EXISTS Platforms (

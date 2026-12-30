@@ -19,7 +19,7 @@ namespace MonkeyJob
     {
         // 本地 CLI 控制、投递授权和浏览器状态共用同一个 WPF 会话。
         private readonly ApplicationWorkflowStore _applicationWorkflowStore = new();
-        private readonly Dictionary<string, ApplicationReviewWindow> _applicationReviewWindows = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, Window> _applicationReviewWindows = new(StringComparer.Ordinal);
         private readonly Dictionary<string, TaskCompletionSource> _approvalNotifications = new(StringComparer.Ordinal);
         private readonly string _controlSessionId = $"session_{Guid.NewGuid():N}";
         // 授权仅保存在当前 WPF 进程。UI 撤销与 CLI 消耗额度共用同一把锁。
@@ -29,7 +29,7 @@ namespace MonkeyJob
         private const int AutonomousApplyMinutes = 30;
         // 列表快照仅用于本次搜索。它不具备提交申请所需的岗位标识。
         private readonly Dictionary<string, SearchCardReference> _searchCardReferences = new(StringComparer.Ordinal);
-        private sealed record SearchCardReference(Microsoft.Playwright.IPage Page, string PageUrl, string CardSelector, int Index, JsonElement Card);
+        private sealed record SearchCardReference(Microsoft.Playwright.IPage Page, string PageUrl, string SourceId, PlatformJobCard Card);
         private LocalControlServer? _controlServer;
 
         private void btnAutonomousApply_Click(object sender, RoutedEventArgs e)
@@ -45,7 +45,8 @@ namespace MonkeyJob
                 }
             }
 
-            var dialog = new AutonomousApplyGrantWindow(AutonomousApplyMinutes) { Owner = this };
+            var attachment = GetJob51AttachmentName();
+            var dialog = new AutonomousApplyGrantWindow(AutonomousApplyMinutes, attachment) { Owner = this };
             if (dialog.ShowDialog() != true)
                 return;
 
@@ -58,7 +59,23 @@ namespace MonkeyJob
                     expiresAt, submissionLimit);
             }
             RefreshAutonomousApplyButton();
-            AppendLog($"已授权本地 CLI 自主投递智联岗位，最多 {submissionLimit} 次。到期时间 {expiresAt.ToLocalTime():yyyy-MM-dd HH:mm:ss zzz}。");
+            AppendLog($"已授权本地 CLI 自主投递智联和 51job 岗位，最多 {submissionLimit} 次。到期时间 {expiresAt.ToLocalTime():yyyy-MM-dd HH:mm:ss zzz}。");
+        }
+
+        private string? GetJob51AttachmentName()
+        {
+            var name = _appConfig?.Job51?.PreferredAttachmentName?.Trim();
+            return string.IsNullOrEmpty(name) ? null : name;
+        }
+
+        private bool CanSendJob51Attachment(StoredApplication application)
+        {
+            // 第一阶段已扣额度，第二阶段只核对同一授权、有效期与原附件。
+            lock (_autonomousApplyLock)
+                return _autonomousApplyGrant is { } current && current.Id == application.AutonomousGrantId
+                    && current.ExpiresAt > DateTimeOffset.UtcNow && application.ExpiresAt > DateTimeOffset.UtcNow
+                    && application.PreparedAttachmentName is { } attachmentName
+                    && attachmentName == GetJob51AttachmentName();
         }
 
         // 调用方持锁读取。过期和用尽额度的授权均不可用于发起点击。
@@ -89,13 +106,13 @@ namespace MonkeyJob
             AppendLog("因本次投递结果待核实，已撤销当前 AI 自主投递授权。");
         }
 
-        private async Task<object> HandleControlRequestAsync(JsonElement request, CancellationToken cancellationToken)
-        {
-            string? ReadString(JsonElement source, string name) =>
-                source.ValueKind == JsonValueKind.Object && source.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String
-                    ? value.GetString()
-                    : null;
+        private static string? ReadString(JsonElement source, string name) =>
+            source.ValueKind == JsonValueKind.Object && source.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String
+                ? value.GetString()
+                : null;
 
+        private async Task<object> HandleControlRequestAsync(JsonElement request, CancellationToken cancellationToken, bool fromWorkbench = false)
+        {
             var requestId = ReadString(request, "requestId");
             var operation = ReadString(request, "operation");
             var requestedVersion = ReadString(request, "schemaVersion");
@@ -139,18 +156,24 @@ namespace MonkeyJob
                     case "app.capabilities":
                         return Reply("SUCCESS", new { operations = PipeProtocol.Operations,
                             schemaVersion = PipeProtocol.SchemaVersion,
-                            platforms = new[] { "zhilian", "job51" }.Select(sourceId =>
+                            platforms = BrowserPlatforms.Select(entry =>
                             {
-                                var browser = ResolveBrowserOperations(sourceId);
+                                var browser = entry.Value;
                                 return new
                                 {
-                                    sourceId, auth = browser != null,
-                                    search = browser is IJobPlatformSearchOperations,
+                                    sourceId = entry.Key, auth = true,
+                                    search = entry.Key is "yupao" or "boss" || browser is IJobPlatformSearchOperations or IJobPlatformSummaryOperations,
+                                    detail = entry.Key is "yupao" or "boss" || browser is IJobPlatformSearchOperations,
+                                    chromeConnected = entry.Key is "yupao" or "boss" && _chromeBridge.IsConnected(entry.Key),
                                     location = browser is IJobPlatformLocationOperations,
-                                    application = browser is IJobPlatformApplicationOperations
+                                    application = browser is IJobPlatformApplicationOperations,
+                                    manualActions = entry.Key is "yupao" or "boss" ? new[] { "send_resume", "send_greeting" } : Array.Empty<string>(),
+                                    greetingRequired = entry.Key is "yupao" or "boss"
                                 };
                             }).ToArray(),
-                            verifiedLocations = new[] { new { sourceId = "zhilian", city = "广州", districts = new[] { "番禺", "海珠" } } }
+                            verifiedLocations = new[] { new { sourceId = "zhilian", city = "广州", districts = new[] { "番禺", "海珠" } } },
+                            // 非平台来源由离线命令 jobs discover 提供，不占用 WPF 浏览器会话。
+                            discoverySources = JobsManage.Discovery.JobBoardCatalog.SupportedSources
                         }, null, "app.status", "health.check");
 
                     case "health.check":
@@ -158,7 +181,7 @@ namespace MonkeyJob
                         var page = TryGetCurrentBrowserPage();
                         var sourceId = ReadString(arguments, "sourceId") ?? "zhilian";
                         if (!TryResolvePlatform(sourceId, out var platform))
-                            return Fail("UNSUPPORTED_SOURCE", "sourceId 仅支持 zhilian、job51。");
+                            return Fail("UNSUPPORTED_SOURCE", "该 sourceId 尚未接入当前 WPF 版本。");
                         AutonomousApplyGrant? grant;
                         lock (_autonomousApplyLock) grant = GetActiveAutonomousApplyGrant();
                         // 健康检查只读当前 WPF 页面和本地状态，不打开浏览器或改变筛选。
@@ -175,7 +198,7 @@ namespace MonkeyJob
                             locationLabel = locationLabel != null && await locationLabel.CountAsync() == 1
                                 ? await locationLabel.InnerTextAsync(new() { Timeout = 1000 }) : null,
                             regionParameters = hasLocationPicker ? (ResolveBrowserOperations(sourceId) as IJobPlatformLocationOperations)?.GetRegionParameters() : null,
-                            autonomousApply = new { active = grant != null, remaining = grant?.Remaining ?? 0, expiresAt = grant?.ExpiresAt }
+                            autonomousApply = new { active = grant != null && (sourceId is "zhilian" or "job51"), remaining = grant?.Remaining ?? 0, expiresAt = grant?.ExpiresAt }
                         }, null, "app.status", "auth.status");
                     }
 
@@ -191,8 +214,8 @@ namespace MonkeyJob
                             browserReady = PlaywrightUtil.IsReady,
                             browser = await GetBrowserWindowStatus(),
                             busy = false,
-                            autonomousApply = new { active = activeGrant != null, sourceId = "zhilian", remaining = activeGrant?.Remaining ?? 0, expiresAt = activeGrant?.ExpiresAt },
-                            sources = new[] { "zhilian", "job51" }
+                            autonomousApply = new { active = activeGrant != null, sourceId = "zhilian", sourceIds = new[] { "zhilian", "job51" }, remaining = activeGrant?.Remaining ?? 0, expiresAt = activeGrant?.ExpiresAt },
+                            sources = BrowserPlatforms.Keys.ToArray()
                         }, null, "browser.status", "browser.window.status", "auth.status", "auth.login.start", "jobs.search", "jobs.detail", "jobs.match", "application.decide", "application.prepare", "application.status");
 
                     case "browser.status":
@@ -222,7 +245,7 @@ namespace MonkeyJob
                         var sourceId = ReadString(arguments, "sourceId")?.ToLowerInvariant();
                         var url = ReadString(arguments, "url");
                         if (!TryResolvePlatform(sourceId, out var platform))
-                            return Fail("UNSUPPORTED_SOURCE", "sourceId 仅支持 zhilian、job51。");
+                            return Fail("UNSUPPORTED_SOURCE", "该 sourceId 尚未接入当前 WPF 版本。");
                         if (url != null && (!Uri.TryCreate(url, UriKind.Absolute, out var requestedUri) ||
                             requestedUri.Scheme != Uri.UriSchemeHttps || !IsPlatformHost(platform.Host, requestedUri.Host)))
                             return Fail("INVALID_URL", "url 必须是该招聘来源的 HTTPS 页面。");
@@ -240,6 +263,61 @@ namespace MonkeyJob
                         var locationOnly = operation == "jobs.location.set";
                         var sourceId = ReadString(arguments, "sourceId")?.ToLowerInvariant() ?? "zhilian";
                         var operations = ResolveBrowserOperations(sourceId);
+                        if (sourceId is "yupao" or "boss" && !locationOnly && ResolveChromePlatform(sourceId) is { } chromePlatform)
+                            return await ReadChromeAsync(chromePlatform, arguments, null, requestId, cancellationToken);
+                        // 摘要平台单独分派，城市和关键词交给平台适配器处理。
+                        if (!locationOnly && operations is IJobPlatformSummaryOperations summaryOperations)
+                        {
+                            if (arguments.TryGetProperty("keywords", out _) || arguments.TryGetProperty("location", out _)
+                                || arguments.TryGetProperty("fields", out _))
+                                return Fail("INVALID_ARGUMENT", "51job 摘要搜索支持 keyword、city 和 maxResults。");
+                            var summaryKeyword = ReadString(arguments, "keyword")?.Trim();
+                            if (string.IsNullOrWhiteSpace(summaryKeyword))
+                                return Fail("INVALID_ARGUMENT", "jobs.search 必须提供非空 keyword。");
+                            var summaryMode = ReadString(arguments, "mode") ?? "summary";
+                            if (summaryMode != "summary")
+                                return Fail("UNSUPPORTED_SEARCH_MODE", "51job 当前支持 mode: summary。");
+                            var summaryCity = ReadString(arguments, "city")?.Trim().TrimEnd('市') ?? "广州";
+                            var summaryLimit = arguments.TryGetProperty("maxResults", out var summaryMax)
+                                && summaryMax.ValueKind == JsonValueKind.Number && summaryMax.TryGetInt32(out var summaryCount)
+                                ? Math.Clamp(summaryCount, 1, 30) : 15;
+                            controlStage = "search.read_summary";
+                            var result = await summaryOperations.SearchSummariesAsync(summaryKeyword, summaryCity, summaryLimit, cancellationToken);
+                            if (result.ErrorCode == "UNSUPPORTED_CITY")
+                                return Fail(result.ErrorCode, "51job 不支持该城市名称。");
+                            if (result.ErrorCode is { } summaryError)
+                            {
+                                var message = summaryError == "VERIFICATION_REQUIRED"
+                                    ? "51job 搜索页需要访问验证，请在浏览器查看。"
+                                    : "51job 列表未出现，请在浏览器确认是否有岗位结果。";
+                                return Reply("NEEDS_HUMAN", new { sourceId, keyword = summaryKeyword, city = summaryCity },
+                                    new { code = summaryError, message, retryable = false, recoveryActions = new[] { "browser.snapshot" } }, "browser.snapshot");
+                            }
+                            // 首轮试投只使用已有链接模板的番禺岗位，保留数据库记录和去重入口。
+                            var summaryJobs = result.Jobs.Select(summary =>
+                            {
+                                StoredJob? saved = null;
+                                if (summary.CandidateUrl is { } url)
+                                {
+                                    saved = _applicationWorkflowStore.UpsertJob(sourceId, url, summary.Title, summary.Tags);
+                                    saved.CompanyName = summary.Company;
+                                    saved.Salary = summary.Salary;
+                                    saved.Location = summary.Location;
+                                    _applicationWorkflowStore.SaveJob(saved);
+                                }
+                                return new
+                                {
+                                    sourceId, jobId = saved?.Id, externalJobId = summary.ExternalJobId, title = summary.Title, company = summary.Company,
+                                    salary = summary.Salary, location = summary.Location, tags = summary.Tags, candidateUrl = summary.CandidateUrl,
+                                    applied = saved != null && _applicationWorkflowStore.IsRecordedSubmitted(saved.Id)
+                                };
+                            }).ToArray();
+                            return Reply("SUCCESS", new
+                            {
+                                sourceId, keyword = summaryKeyword, city = summaryCity, mode = "summary",
+                                resultCount = summaryJobs.Length, jobs = summaryJobs, canPrepareApplication = summaryJobs.Any(job => job.jobId != null)
+                            }, null, "jobs.search", "application.decide");
+                        }
                         if (operations is not IJobPlatformSearchOperations searchOperations)
                             return Fail("UNSUPPORTED_SOURCE", "当前平台尚未接入 CLI 搜索。");
                         var locationOperations = operations as IJobPlatformLocationOperations;
@@ -346,7 +424,6 @@ namespace MonkeyJob
                                 new { code = "SEARCH_FORM_NOT_FOUND", message = "未找到唯一的智联职位搜索框；请检查页面后重试。", retryable = false, recoveryActions = new[] { "browser.snapshot" } },
                                 "browser.snapshot");
 
-                        var selectors = SearchSelectors.Load(sourceId);
                         PlatformLocation? confirmedLocation = null;
                         PlatformRegionParameters? selectedRegionParameters = null;
                         if (requestedLocation != null)
@@ -423,12 +500,6 @@ namespace MonkeyJob
                             try { citySelectionValue = (await cityInput.InputValueAsync()).Trim(); } catch { }
                         }
 
-                        // New Zhaopin pages may update the result list in-place and keep
-                        // the browser at /jobs/. Capture the existing cards so that a
-                        // changed SPA result list can be distinguished from home-page
-                        // recommendations without trusting the URL alone.
-                        var cardSelector = $"{selectors.GetProperty("resultContainer").GetString()} {selectors.GetProperty("resultItem").GetString()}";
-                        var fallbackSelector = selectors.GetProperty("fallbackResultItem").GetString();
                         controlStage = "search.submit_keyword";
                         var search = await searchOperations.SearchAsync(keyword, cancellationToken);
                         var (routeConfirmed, cardsChanged, retryAfterSeconds) = search;
@@ -488,226 +559,19 @@ namespace MonkeyJob
                             }
                         }
 
-                        controlStage = "search.wait_job_cards";
-                        try { await page.Locator($"{cardSelector}, {fallbackSelector}").First.WaitForAsync(new() { Timeout = 8000 }); }
-                        catch (TimeoutException) { }
-
-                        // 轻量模式只读取 DOM，列表遮罩不会影响卡片读取。
-                        if (mode == "full")
-                        {
-                            controlStage = "search.dismiss_message_guide";
-                            var messageGuide = page.Locator(".im-message-entry-guide__mask:visible");
-                            if (await messageGuide.CountAsync() > 0 && !await TryDismissZhilianMessageGuideAsync(messageGuide))
-                                return Reply("NEEDS_HUMAN", new { sourceId, keyword, city, pageUrl },
-                                    new { code = "MESSAGE_GUIDE_BLOCKING_SEARCH", message = "智联消息入口引导遮住了岗位列表，请在浏览器关闭引导后重试。", retryable = false, recoveryActions = new[] { "browser.snapshot", "jobs.search" } },
-                                    "browser.snapshot", "jobs.search");
-                        }
-
                         controlStage = "search.parse_job_cards";
-                        // 将配置作为 JSON 字符串传入，避免 Playwright 对 JsonElement 参数执行不兼容的转换。
-                        var jobs = await page.EvaluateAsync<JsonElement>("""
-                            ({ maxResults, selectorsJson, cardSelector, fallbackSelector }) => {
-                              const selectors = JSON.parse(selectorsJson);
-                              const fields = selectors.fields;
-                              const cards = Array.from(document.querySelectorAll(cardSelector));
-                              const norm = value => (value || '').replace(/\s+/g, ' ').trim();
-                              const firstText = (root, selectors) => {
-                                for (const selector of selectors) {
-                                  const element = root.querySelector(selector);
-                                  const value = norm(element?.innerText || element?.textContent);
-                                  if (value) return value;
-                                }
-                                return '';
-                              };
-                              const safeUrl = root => {
-                                const anchor = root.matches?.(fallbackSelector)
-                                  ? root : root.querySelector(fields.link.join(","));
-                                const raw = anchor?.getAttribute('href') || root.getAttribute('data-url') || root.getAttribute('data-href');
-                                if (!raw) return '';
-                                try {
-                                  const url = new URL(raw, location.href);
-                                  return /(^|\.)zhaopin\.com$/i.test(url.hostname) && /(^|\/)(jobdetail|job_detail)\//i.test(url.pathname) ? url.href : '';
-                                } catch { return ''; }
-                              };
-                              if (cards.length) return cards.slice(0, maxResults).map((card, index) => {
-                                const lines = (card.innerText || card.textContent || '').split(/\n+/).map(norm).filter(Boolean);
-                                return {
-                                  index, title: firstText(card, fields.title) || lines[0] || '',
-                                  url: safeUrl(card), text: norm(card.innerText || card.textContent).slice(0, 1200),
-                                  tags: fields.tags ? firstText(card, fields.tags) : '',
-                                  company: firstText(card, fields.company),
-                                  salary: firstText(card, fields.salary),
-                                  location: firstText(card, fields.location)
-                                };
-                              }).filter(job => job.title && job.title.length <= 160);
-
-                              // Compatibility fallback for older result pages.
-                              const anchors = Array.from(document.querySelectorAll(fallbackSelector));
-                              const seen = new Set();
-                              const jobs = [];
-                              for (const a of anchors) {
-                                const url = safeUrl(a);
-                                if (!url || seen.has(url)) continue;
-                                seen.add(url);
-                                const anchorTitle = norm(a.innerText || a.textContent);
-                                let node = a;
-                                let card = a;
-                                for (let i = 0; i < 7 && node.parentElement; i++) {
-                                  node = node.parentElement;
-                                  const text = (node.innerText || '').replace(/\s+/g, ' ').trim();
-                                  if (text.length > 1800) break;
-                                  if (text.length >= anchorTitle.length + 20) card = node;
-                                }
-                                const lines = (card.innerText || '').split(/\n+/).map(norm).filter(Boolean);
-                                const title = firstText(card, selectors.fallbackFields.title) || lines[0] || '';
-                                if (!title || title.startsWith('查看')) continue;
-                                const text = norm(card.innerText || title).slice(0, 1200);
-                                jobs.push({
-                                  title, url, text, company: firstText(card, selectors.fallbackFields.company),
-                                  salary: firstText(card, selectors.fallbackFields.salary),
-                                  location: firstText(card, selectors.fallbackFields.location)
-                                });
-                                if (jobs.length >= maxResults) break;
-                              }
-                              return jobs;
-                            }
-                            """, new { maxResults, selectorsJson = selectors.GetRawText(), cardSelector, fallbackSelector });
-
-                        // The new layout renders the list as div.job-card and places the
-                        // selected job's full description in div.job-description__content.
-                        // When a card has no direct link, select it and read the detail
-                        // panel's job URL so every stored ID remains tied to that card.
-                        var modernCards = page.Locator(cardSelector);
-                        var modernCardCount = Math.Min(await modernCards.CountAsync(), maxResults);
-                        var unresolvedJobCount = 0;
-                        var cardFailures = new Dictionary<string, int>(StringComparer.Ordinal);
-                        if (mode == "full" && modernCardCount > 0)
-                        {
-                            var expandedJobs = new List<JsonElement>();
-                            for (var index = 0; index < modernCardCount; index++)
-                            {
-                                var card = modernCards.Nth(index);
-                                var cardStage = "read_card";
-                                JsonElement cardData = default;
-                                try
-                                {
-                                    cardData = await card.EvaluateAsync<JsonElement>("""
-                                        (element, fieldsJson) => {
-                                          const fields = JSON.parse(fieldsJson);
-                                          const norm = value => (value || '').replace(/\s+/g, ' ').trim();
-                                          const first = selectors => { for (const selector of selectors) { const e=element.querySelector(selector); const t=norm(e?.innerText||e?.textContent); if(t)return t; } return ''; };
-                                          const lines=(element.innerText||element.textContent||'').split(/\n+/).map(norm).filter(Boolean);
-                                          const candidates=[...element.querySelectorAll(fields.link.join(","))].map(a=>a.getAttribute('href'));
-                                          for (const node of [element,...element.querySelectorAll('[data-url],[data-href],[data-job-url]')])
-                                            candidates.push(node.dataset.url,node.dataset.href,node.dataset.jobUrl);
-                                          let url='';
-                                          for (const raw of candidates.filter(Boolean)) {
-                                            try { const u=new URL(raw,location.href); if(u.protocol==='https:'&&/(^|\.)zhaopin\.com$/i.test(u.hostname)&&/(^|\/)(jobdetail|job_detail)\//i.test(u.pathname)){url=u.href;break;} } catch {}
-                                          }
-                                          const title=first(fields.title)||lines[0]||'';
-                                          return {title:/^\d+(?:\.\d+)?(?:[-–]\d+(?:\.\d+)?)?(?:万|元|[kK])(?:[·/].*)?$/.test(title)?'':title,
-                                            url,text:norm(element.innerText||element.textContent).slice(0,1200),
-                                            company:first(fields.company),salary:first(fields.salary),
-                                            location:first(fields.location)};
-                                        }
-                                        """, selectors.GetProperty("fields").GetRawText(), new() { Timeout = 2500 });
-                                    if (!cardData.TryGetProperty("title", out var titleValue) || string.IsNullOrWhiteSpace(titleValue.GetString())) continue;
-
-                                    var directUrl = cardData.TryGetProperty("url", out var directUrlValue) ? directUrlValue.GetString() : null;
-                                    var previousDetailUrl = await GetSelectedZhilianJobUrlAsync(page);
-                                    var previousDescription = await ReadPanelDescriptionAsync();
-                                    var expectedTitle = titleValue.GetString()!;
-                                    // 搜索后面板可能已选中首条。先验证岗位标题和链接，避免对旧焦点重复点击。
-                                    var panelAlreadyMatches = !string.IsNullOrWhiteSpace(previousDetailUrl) &&
-                                        await HasZhilianSelectedTitleAsync(page, expectedTitle) &&
-                                        (string.IsNullOrWhiteSpace(directUrl) || SameZhilianJobUrl(directUrl, previousDetailUrl));
-                                    if (!panelAlreadyMatches)
-                                    {
-                                        cardStage = "click_card";
-                                        // 优先点击卡片的可见职位标题。整张卡片中心可能落在空白或被浮层覆盖。
-                                        var title = card.GetByText(expectedTitle, new() { Exact = true });
-                                        var clickTarget = await title.CountAsync() == 1 && await title.IsVisibleAsync() ? title : card;
-                                        await clickTarget.ScrollIntoViewIfNeededAsync(new() { Timeout = 1500 });
-                                        await clickTarget.ClickAsync(new() { Timeout = 2500 });
-                                    }
-                                    cardStage = "read_detail";
-                                    var selectedDetailUrl = "";
-                                    var detailAssociationConfirmed = false;
-                                    for (var attempt = 0; attempt < 12; attempt++)
-                                    {
-                                        selectedDetailUrl = await GetSelectedZhilianJobUrlAsync(page);
-                                        if (!string.IsNullOrWhiteSpace(selectedDetailUrl) &&
-                                            (string.IsNullOrWhiteSpace(directUrl)
-                                                ? (panelAlreadyMatches || !SameZhilianJobUrl(previousDetailUrl, selectedDetailUrl)) &&
-                                                  await HasZhilianSelectedTitleAsync(page, expectedTitle)
-                                                : SameZhilianJobUrl(directUrl, selectedDetailUrl)))
-                                        {
-                                            detailAssociationConfirmed = true;
-                                            break;
-                                        }
-                                        await Task.Delay(250, cancellationToken);
-                                    }
-                                    if (string.IsNullOrWhiteSpace(directUrl) && detailAssociationConfirmed)
-                                        directUrl = selectedDetailUrl;
-                                    if (string.IsNullOrWhiteSpace(directUrl))
-                                    {
-                                        RecordCardFailure("panel_identity_missing");
-                                        // 详情内容确实更新时，允许返回仅供筛选的候选，保留临时卡片引用。
-                                        var unlinked = await ReadPanelDescriptionAsync();
-                                        if (unlinked.Length > 0 && unlinked != previousDescription &&
-                                            await HasZhilianSelectedTitleAsync(page, expectedTitle))
-                                            AddSearchCard(cardData, "", unlinked, index);
-                                        continue;
-                                    }
-
-                                    var detailText = detailAssociationConfirmed ? await ReadPanelDescriptionAsync() : "";
-                                    AddSearchCard(cardData, directUrl, detailText);
-                                }
-                                catch (Exception ex) when (ex is TimeoutException or Microsoft.Playwright.PlaywrightException)
-                                {
-                                    // 单张卡片卡住时保留已有稳定链接，继续解析后续结果。
-                                    // 仅记录可识别的 Playwright 动作失败原因，不输出页面原文。
-                                    var cause = ex.Message.Contains("intercepts pointer events", StringComparison.Ordinal) ? "pointer_intercepted"
-                                        : ex.Message.Contains("not visible", StringComparison.Ordinal) ? "not_visible"
-                                        : ex.Message.Contains("not stable", StringComparison.Ordinal) ? "not_stable"
-                                        : ex.Message.Contains("outside of the viewport", StringComparison.Ordinal) ? "outside_viewport"
-                                        : ex.GetType().Name;
-                                    RecordCardFailure($"{cardStage}:{cause}");
-                                    AppendLog($"智联搜索卡片 {index + 1} 在 {cardStage} 失败（{ex.GetType().Name}）。");
-                                    if (cardData.ValueKind == JsonValueKind.Object &&
-                                        cardData.GetProperty("title").GetString() is { Length: > 0 } &&
-                                        cardData.GetProperty("url").GetString() is { Length: > 0 } verifiedCardUrl)
-                                        AddSearchCard(cardData, verifiedCardUrl, "");
-                                }
-                            }
-
-                            void RecordCardFailure(string stage) =>
-                                cardFailures[stage] = cardFailures.GetValueOrDefault(stage) + 1;
-
-                            Task<string> ReadPanelDescriptionAsync() => page.EvaluateAsync<string>("""
-                                () => (document.querySelector('.job-description__content')?.innerText||'').replace(/\s+/g,' ').trim().slice(0,6000)
-                                """);
-
-                            void AddSearchCard(JsonElement card, string url, string description, int? index = null)
-                            {
-                                var text = card.GetProperty("text").GetString() ?? "";
-                                var location = card.GetProperty("location").GetString();
-                                expandedJobs.Add(JsonSerializer.SerializeToElement(new
-                                {
-                                    title = card.GetProperty("title").GetString(), url, text, description, index,
-                                    company = card.GetProperty("company").GetString() ?? "",
-                                    salary = card.GetProperty("salary").GetString() ?? "",
-                                    location = string.IsNullOrWhiteSpace(location) && requestedLocation == null ? text : location,
-                                    combinedText = string.Join(" ", text, description)
-                                }));
-                            }
-                            unresolvedJobCount = modernCardCount - expandedJobs.Count(job => !string.IsNullOrEmpty(ReadString(job, "url")));
-                            if (expandedJobs.Count == 0)
-                                return Reply("NEEDS_HUMAN", new { sourceId, keyword, city, pageUrl, cardFailures, candidates = jobs, page = await SnapshotControlPageAsync(page) },
-                                    new { code = "JOB_DETAIL_LINK_NOT_FOUND", message = "已识别智联新版岗位卡片，但未能从卡片或对应详情面板取得稳定岗位链接；未保存岗位，请检查页面结构。", retryable = false, recoveryActions = new[] { "browser.snapshot" } },
-                                    "browser.snapshot");
-                            jobs = JsonSerializer.SerializeToElement(expandedJobs);
-                        }
+                        var cards = await searchOperations.ReadJobCardsAsync(maxResults, mode == "full", cancellationToken);
+                        var unresolvedJobCount = cards.UnresolvedCount;
+                        var cardFailures = cards.Failures;
+                        var jobs = JsonSerializer.SerializeToElement(cards.Cards, JsonSerializerOptions.Web);
+                        if (cards.ErrorCode == "MESSAGE_GUIDE_BLOCKING_SEARCH")
+                            return Reply("NEEDS_HUMAN", new { sourceId, keyword, city, pageUrl },
+                                new { code = cards.ErrorCode, message = "智联消息入口引导遮住了岗位列表，请在浏览器关闭引导后重试。", retryable = false, recoveryActions = new[] { "browser.snapshot", "jobs.search" } },
+                                "browser.snapshot", "jobs.search");
+                        if (cards.ErrorCode == "JOB_DETAIL_LINK_NOT_FOUND")
+                            return Reply("NEEDS_HUMAN", new { sourceId, keyword, city, pageUrl, cardFailures, candidates = jobs, page = await SnapshotControlPageAsync(page) },
+                                new { code = cards.ErrorCode, message = "已识别智联新版岗位卡片，但未能从卡片或对应详情面板取得稳定岗位链接；未保存岗位，请检查页面结构。", retryable = false, recoveryActions = new[] { "browser.snapshot" } },
+                                "browser.snapshot");
 
                         if (!routeConfirmed || confirmedLocation != null)
                         {
@@ -794,10 +658,10 @@ namespace MonkeyJob
                                 if (mode == "full" && !string.IsNullOrWhiteSpace(description)) saved.Description = description;
                                 _applicationWorkflowStore.SaveJob(saved);
                             }
-                            else if (item.TryGetProperty("index", out var cardIndex) && cardIndex.ValueKind == JsonValueKind.Number && cardIndex.TryGetInt32(out var index))
+                            else if (item.Deserialize<PlatformJobCard>(JsonSerializerOptions.Web) is { Index: not null } card)
                             {
                                 resultRef = $"result_{Guid.NewGuid():N}";
-                                _searchCardReferences[resultRef] = new(page, page.Url, cardSelector, index, item.Clone());
+                                _searchCardReferences[resultRef] = new(page, page.Url, sourceId, card);
                             }
                             else
                             {
@@ -866,6 +730,8 @@ namespace MonkeyJob
                             job = _applicationWorkflowStore.GetJob(jobId!);
                             if (job == null) return Fail("JOB_NOT_FOUND", "未找到该岗位；请重新搜索并使用返回的 jobId。", false);
                         }
+                        if (job.SourceId is "yupao" or "boss" && ResolveChromePlatform(job.SourceId) is { } chromePlatform)
+                            return await ReadChromeAsync(chromePlatform, arguments, job, requestId, cancellationToken);
                         if (ResolveBrowserOperations(job.SourceId) is not IJobPlatformSearchOperations operations)
                             return Fail("UNSUPPORTED_SOURCE", "当前平台尚未接入 CLI 岗位详情。", false);
 
@@ -917,11 +783,14 @@ namespace MonkeyJob
 
                         // 复用 WPF 的已保存画像和筛选设置。匹配只返回建议，不写入投递决定。
                         var match = await _resumeProfileAIService.CheckJobAsync(job.SearchText, job.Title,
-                            job.Description, "", string.Join(",", _appConfig.FilterKeywords), cancellationToken);
+                            job.Description, "", string.Join(",", _appConfig.FilterKeywords), cancellationToken,
+                            compareJobs: job.SourceId is "yupao" or "boss");
                         return match.Status switch
                         {
                             JobMatchStatus.Matched or JobMatchStatus.NeedsReview or JobMatchStatus.NotMatched =>
-                                Reply("SUCCESS", new { jobId, status = match.Status.ToString(), reason = match.Reason }, null, "application.decide"),
+                                Reply("SUCCESS", job.SourceId is "yupao" or "boss"
+                                    ? (object)new { jobId, status = match.Status.ToString(), reason = match.Reason, fitLevel = match.FitLevel }
+                                    : new { jobId, status = match.Status.ToString(), reason = match.Reason }, null, "application.decide"),
                             _ => Reply("FAILED", null, new
                             {
                                 code = match.Status.ToString(),
@@ -945,10 +814,12 @@ namespace MonkeyJob
                             return Fail("INVALID_ARGUMENT", "application.decide 需要 jobId，decision 只能是 apply、skip 或 pending。");
                         var job = _applicationWorkflowStore.GetJob(jobId);
                         if (job == null) return Fail("JOB_NOT_FOUND", "未找到岗位；请重新搜索并使用返回的 jobId。", false);
-                        if (decision == "apply" && string.IsNullOrWhiteSpace(job.Description))
+                        if (decision == "apply" && job.SourceId != "job51" && string.IsNullOrWhiteSpace(job.Description))
                             return Fail("DESCRIPTION_REQUIRED", "请先调用 jobs.detail 获取岗位描述，再做投递决定。");
-                        if (_applicationWorkflowStore.IsRecordedSubmitted(jobId)) return Fail("ALREADY_SUBMITTED", "岗位已成功提交，不能修改筛选决策。", false);
+                        if (job.SourceId is not ("yupao" or "boss") && _applicationWorkflowStore.IsRecordedSubmitted(jobId)) return Fail("ALREADY_SUBMITTED", "岗位已成功提交，不能修改筛选决策。", false);
                         if (_applicationWorkflowStore.FindActiveApplication(jobId) != null) return Fail("APPLICATION_IN_PROGRESS", "该岗位已有准备中、待确认或待核实的申请；请先查询 application.status。", false);
+                        if (prepareNow && job.SourceId is "yupao" or "boss" && !fromWorkbench && ValidateChromeGreeting(arguments) is { } greetingError)
+                            return Fail("INVALID_GREETING", greetingError);
                         job.Decision = decision;
                         job.DecisionReason = string.IsNullOrWhiteSpace(reason) ? null : reason[..Math.Min(reason.Length, 1000)];
                         job.DecisionAt = DateTimeOffset.UtcNow;
@@ -958,7 +829,7 @@ namespace MonkeyJob
                         {
                             var prepareRequest = JsonNode.Parse(request.GetRawText())!.AsObject();
                             prepareRequest["operation"] = "application.prepare";
-                            return await HandleControlRequestAsync(JsonSerializer.SerializeToElement(prepareRequest), cancellationToken);
+                            return await HandleControlRequestAsync(JsonSerializer.SerializeToElement(prepareRequest), cancellationToken, fromWorkbench);
                         }
                         return Reply("SUCCESS", new { jobId, decision = job.Decision, reason = job.DecisionReason, decidedAt = job.DecisionAt }, null,
                             decision == "apply" ? new[] { "jobs.detail", "application.prepare", "application.status" } : new[] { "jobs.search", "jobs.detail", "application.decide" });
@@ -970,7 +841,9 @@ namespace MonkeyJob
                         if (string.IsNullOrWhiteSpace(jobId)) return Fail("INVALID_ARGUMENT", "application.prepare 必须提供 jobId。");
                         var job = _applicationWorkflowStore.GetJob(jobId);
                         if (job == null) return Fail("JOB_NOT_FOUND", "未找到该岗位；请重新搜索并使用返回的 jobId。", false);
-                        if (job.SourceId != "zhilian") return Fail("UNSUPPORTED_ACTION", "当前只接入智联招聘的正式简历投递动作。", false);
+                        if (job.SourceId is "yupao" or "boss" && ResolveChromePlatform(job.SourceId) is { } chromePlatform)
+                            return await PrepareChromeApplicationAsync(chromePlatform, job, arguments, requestId, cancellationToken, fromWorkbench);
+                        if (job.SourceId is not ("zhilian" or "job51")) return Fail("UNSUPPORTED_ACTION", "当前平台尚未接入投递。", false);
                         if (job.Decision != "apply") return Fail("DECISION_REQUIRED", "请先调用 application.decide 将该岗位标记为 apply；该决策本身不会投递。", false);
                         if (_applicationWorkflowStore.IsRecordedSubmitted(jobId)) return Fail("ALREADY_SUBMITTED", "该岗位已有本地成功记录，禁止重复投递。", false);
                         var existing = _applicationWorkflowStore.FindActiveApplication(jobId);
@@ -991,7 +864,7 @@ namespace MonkeyJob
                         var platform = ResolvePlatform(job.SourceId)!;
                         var authState = await GetAuthStateAsync(page, platform);
                         if (authState != "AUTHENTICATED") return Reply("NEEDS_HUMAN", new { jobId, authState },
-                            new { code = authState == "NEEDS_LOGIN" ? "LOGIN_REQUIRED" : "AUTH_NOT_CONFIRMED", message = "智联登录状态未能明确确认；请在 WPF 完成登录并重试。", retryable = false, recoveryActions = new[] { "auth.login.start", "auth.status", "browser.snapshot" } }, "auth.login.start", "auth.status");
+                            new { code = authState == "NEEDS_LOGIN" ? "LOGIN_REQUIRED" : "AUTH_NOT_CONFIRMED", message = $"{platform.DisplayName}登录状态未能明确确认；请在 WPF 完成登录并重试。", retryable = false, recoveryActions = new[] { "auth.login.start", "auth.status", "browser.snapshot" } }, "auth.login.start", "auth.status");
 
                         if (ResolveBrowserOperations(job.SourceId) is not IJobPlatformApplicationOperations operations)
                             return Fail("UNSUPPORTED_SOURCE", "当前平台尚未接入 CLI 投递。");
@@ -1006,7 +879,7 @@ namespace MonkeyJob
 
                         var repository = _dataManager?.GetRepository();
                         if (repository == null) return Fail("PERSISTENCE_UNAVAILABLE", "无法访问投递记录数据库，已停止准备。", true);
-                        var platformId = await repository.GetOrCreatePlatformIdAsync("智联招聘");
+                        var platformId = await repository.GetOrCreatePlatformIdAsync(platform.DisplayName);
                         job.CompanyName = NormalizeCompany(job.CompanyName, job.Location);
                         if (await repository.IsCompanyInBlacklistAsync(platformId, job.CompanyName) ||
                             await repository.IsJobInBlacklistAsync(platformId, job.Url))
@@ -1016,6 +889,7 @@ namespace MonkeyJob
 
                         var requestsAutonomousGrant = arguments.TryGetProperty("useAutonomousGrant", out var grantOption)
                             && grantOption.ValueKind == JsonValueKind.True;
+                        var preferredAttachmentName = job.SourceId == "job51" ? GetJob51AttachmentName() : null;
                         AutonomousApplyGrant? grant = null;
                         if (requestsAutonomousGrant)
                         {
@@ -1026,16 +900,19 @@ namespace MonkeyJob
                                 grant = GetActiveAutonomousApplyGrant();
                             if (grant == null)
                                 return Fail("AUTONOMOUS_GRANT_REQUIRED", "请先在 WPF 开启 AI 自主投递授权，或改用逐条审核。");
+                            if (job.SourceId == "job51" && preferredAttachmentName == null)
+                                return Fail("DEFAULT_ATTACHMENT_REQUIRED", "请在 WPF 设置保存 51job 默认附件。");
                         }
 
                         var application = new StoredApplication
                         {
                             ApplicationId = $"app_{Guid.NewGuid():N}", JobId = jobId, SourceId = job.SourceId,
-                            ResumeId = "platform_default", Action = "zhilian.submit_resume",
+                            ResumeId = "platform_default", Action = $"{job.SourceId}.submit_resume",
                             State = grant == null ? "WAITING_CONFIRM" : "APPROVED",
                             AutonomousGrantId = grant?.Id, ApprovedAt = grant == null ? null : DateTimeOffset.UtcNow,
                             PreparedUrl = target.PageUrl, PreparedSurface = surface,
                             PreparedPageTitle = target.PageTitle, PreparedButtonText = target.ButtonText,
+                            PreparedAttachmentName = preferredAttachmentName,
                             CreatedAt = DateTimeOffset.UtcNow, ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(15)
                         };
                         _applicationWorkflowStore.CreateApplication(application);
@@ -1049,13 +926,17 @@ namespace MonkeyJob
                             }, null, "application.submit", "application.status");
                         }
 
-                        var safePreview = $"{job.Title}\n{job.CompanyName}\n{job.Salary}\n{job.Location}\n\n{job.Description}";
+                        var previewBody = job.SourceId == "job51" ? $"列表摘要（未读取 JD）\n{job.SearchText}" : job.Description;
+                        var safePreview = $"{job.Title}\n{job.CompanyName}\n{job.Salary}\n{job.Location}\n\n{previewBody}";
                         if (safePreview.Length > 5000) safePreview = safePreview[..5000] + "…";
                         await Dispatcher.InvokeAsync(() =>
                         {
-                            var review = new ApplicationReviewWindow(job.Title, job.CompanyName, "智联招聘",
-                                "点击“立即投递”，向企业提交智联账号当前默认在线简历。",
-                                "智联账号当前默认在线简历（不是本地简历文件）", job.Url, safePreview, application.ExpiresAt, approved =>
+                            var review = new ApplicationReviewWindow(job.Title, job.CompanyName, platform.DisplayName,
+                                $"点击“{target.ButtonText}”，向企业提交{platform.DisplayName}账号当前默认在线简历。",
+                                job.SourceId == "job51"
+                                    ? preferredAttachmentName is null ? "在 51job 弹窗手动选择附件简历" : $"默认选中站内附件「{preferredAttachmentName}」，由你点击发送"
+                                    : $"{platform.DisplayName}账号当前默认在线简历（不是本地简历文件）",
+                                job.Url, safePreview, application.ExpiresAt, approved =>
                                 {
                                     var stillValid = application.ExpiresAt > DateTimeOffset.UtcNow;
                                     application.State = approved && stillValid ? "APPROVED" : approved ? "EXPIRED" : "CANCELLED";
@@ -1071,14 +952,16 @@ namespace MonkeyJob
                                 _applicationReviewWindows.Remove(application.ApplicationId);
                                 _approvalNotifications.Remove(application.ApplicationId);
                                 completion.TrySetResult();
+                                RefreshWorkbenchApproval();
                             };
                             review.Show();
                             BringApprovalToFront(review);
+                            RefreshWorkbenchApproval();
                         });
                         return Reply("WAITING_CONFIRM", new
                         {
                             applicationId = application.ApplicationId, jobId, state = application.State,
-                            action = application.Action, surface = application.PreparedSurface, resume = new { source = "zhilian_account", selection = "platform_default" },
+                            action = application.Action, surface = application.PreparedSurface, resume = new { source = $"{job.SourceId}_account", selection = "platform_default" },
                             expiresAt = application.ExpiresAt, reviewWindow = "WPF 用户确认窗口已打开"
                         }, null, "application.waitForDecision", "application.status");
                     }
@@ -1120,7 +1003,7 @@ namespace MonkeyJob
                         var jobId = ReadString(arguments, "jobId")?.Trim();
                         var application = !string.IsNullOrWhiteSpace(applicationId)
                             ? _applicationWorkflowStore.GetApplication(applicationId)
-                            : !string.IsNullOrWhiteSpace(jobId) ? _applicationWorkflowStore.FindLatestApplication(jobId) : null;
+                            : !string.IsNullOrWhiteSpace(jobId) ? _applicationWorkflowStore.FindLatestApplication(jobId, ReadString(arguments, "action")) : null;
                         if (application == null) return Fail("APPLICATION_NOT_FOUND", "未找到该申请记录，请先调用 application.prepare。", false);
                         var timedOut = false;
                         if (waiting && application.State == "WAITING_CONFIRM")
@@ -1175,6 +1058,8 @@ namespace MonkeyJob
                             }, new { code = "ALREADY_SUBMITTED", message = "该申请已成功提交。", retryable = false, recoveryActions = new[] { "application.status" } },
                                 "application.status");
                         }
+                        if (application.SourceId is "yupao" or "boss")
+                            return Fail("MANUAL_ACTION_REQUIRED", "请在对应平台页面手动发送并在 WPF 登记发送结果。");
                         if (application.State != "APPROVED") return Fail("APPROVAL_REQUIRED", "该申请尚未获得 WPF 审核或临时自主投递授权。", false);
                         if (application.AutonomousGrantId != null && requestedSession != _controlSessionId)
                             return Fail("SESSION_REQUIRED", "自主投递提交必须带上当前 app.status 返回的 sessionId。");
@@ -1206,7 +1091,7 @@ namespace MonkeyJob
                         }
                         var repository = _dataManager?.GetRepository();
                         if (repository == null) return Fail("PERSISTENCE_UNAVAILABLE", "无法检查重复投递记录，已停止操作。", false);
-                        var platformId = await repository.GetOrCreatePlatformIdAsync("智联招聘");
+                        var platformId = await repository.GetOrCreatePlatformIdAsync(platform.DisplayName);
                         if (await repository.IsCompanyInBlacklistAsync(platformId, NormalizeCompany(job.CompanyName, job.Location)) ||
                             await repository.IsJobInBlacklistAsync(platformId, job.Url))
                             return Fail("BLACKLISTED", "岗位或公司位于 WPF 黑名单。");
@@ -1219,7 +1104,9 @@ namespace MonkeyJob
                             return Fail("UNSUPPORTED_SOURCE", "当前平台尚未接入 CLI 投递。");
                         var verification = await operations.VerifyApplicationAsync(job.Url, new(
                             application.PreparedUrl, application.PreparedPageTitle, application.PreparedButtonText,
-                            application.PreparedSurface), cancellationToken);
+                            application.PreparedSurface, application.PreparedAttachmentName,
+                            application.SourceId == "job51" && application.AutonomousGrantId != null
+                                ? () => CanSendJob51Attachment(application) : null), cancellationToken);
                         if (verification.FailureCode == "RECEIPT_ALREADY_VISIBLE")
                             return Fail("RECEIPT_ALREADY_VISIBLE", "当前页面已有投递回执，请关闭回执并核对岗位后再继续。");
                         if (verification.Action is not { } verifiedAction)
@@ -1234,7 +1121,8 @@ namespace MonkeyJob
                         lock (_autonomousApplyLock)
                         {
                             var grant = GetActiveAutonomousApplyGrant();
-                            if (application.AutonomousGrantId != null && grant?.Id != application.AutonomousGrantId)
+                            if (application.AutonomousGrantId != null && (grant?.Id != application.AutonomousGrantId
+                                || (application.SourceId == "job51" && !CanSendJob51Attachment(application))))
                             {
                                 application.State = "EXPIRED";
                                 application.ErrorCode = "AUTONOMOUS_GRANT_INACTIVE";
@@ -1250,13 +1138,19 @@ namespace MonkeyJob
                         }
                         if (application.AutonomousGrantId != null)
                             Dispatcher.BeginInvoke(RefreshAutonomousApplyButton);
-                        var successText = await receiptTask;
+                        string? successText;
+                        try { successText = await receiptTask; }
+                        catch (Exception ex)
+                        {
+                            _logger.LogWarning(ex, "点击后未能核验平台投递回执");
+                            successText = null;
+                        }
                         if (successText is null)
                         {
                             application.State = "SUBMISSION_UNCERTAIN"; application.ErrorCode = "SUBMISSION_UNCERTAIN"; _applicationWorkflowStore.SaveApplication(application);
                             RevokeAutonomousApplyOnUncertain(application);
                             return Reply("NEEDS_HUMAN", new { applicationId, jobId = job.Id, state = application.State },
-                                new { code = "SUBMISSION_UNCERTAIN", message = "没有读取到明确的智联成功回执；请核对投递记录，禁止自动重试。", retryable = false, recoveryActions = new[] { "browser.snapshot", "application.status" } }, "browser.snapshot", "application.status");
+                                new { code = "SUBMISSION_UNCERTAIN", message = "没有读取到明确的平台成功回执；请核对投递记录，禁止自动重试。", retryable = false, recoveryActions = new[] { "browser.snapshot", "application.status" } }, "browser.snapshot", "application.status");
                         }
 
                         application.State = "SUBMITTED"; application.SubmittedAt = DateTimeOffset.UtcNow; application.Evidence = successText;
@@ -1273,7 +1167,7 @@ namespace MonkeyJob
                             await repository.AddAppliedJobsBatchAsync(new[] { CreateAppliedEntry(job, platformId, application.SubmittedAt!.Value) });
                             databaseRecorded = true;
                         }
-                        catch { AppendLog("智联回执已确认，本次同步到 WPF 投递数据库失败；下次搜索将尝试补写。"); }
+                        catch { AppendLog("平台回执已确认，本次同步到 WPF 投递数据库失败。"); }
                         // 回执持久化后直接返回结论，避免页面快照耗时或失败影响成功响应。
                         return Reply("SUCCESS", new
                         {
@@ -1294,22 +1188,39 @@ namespace MonkeyJob
                     case "auth.status":
                     {
                         var sourceId = ReadString(arguments, "sourceId")?.ToLowerInvariant();
-                        if (!TryResolvePlatform(sourceId, out var platform)) return Fail("UNSUPPORTED_SOURCE", "sourceId 仅支持 zhilian、job51。");
+                        if (sourceId is "yupao" or "boss")
+                            return Reply("SUCCESS", new { sourceId, chromeConnected = _chromeBridge.IsConnected(sourceId), authState = "UNKNOWN" }, null, "auth.login.start", "jobs.search");
+                        if (!TryResolvePlatform(sourceId, out var platform)) return Fail("UNSUPPORTED_SOURCE", "该 sourceId 尚未接入当前 WPF 版本。");
                         // 本地会话可尝试恢复，已登录状态仍需当前平台页面的证据。
                         var hasSavedSession = PlaywrightUtil.IsCookieValid(platform.CookiePath);
                         var page = TryGetCurrentBrowserPage();
+                        if (page == null && PlaywrightUtil.IsLoginPageClosed(platform.Host))
+                            return Reply("NEEDS_HUMAN", new { sourceId, authState = "PAGE_CLOSED", hasSavedSession },
+                                new { code = "PAGE_CLOSED", message = "平台页面已关闭，请检查浏览器。", retryable = false, recoveryActions = new[] { "browser.window.status" } },
+                                "browser.window.status");
                         if (page == null) return Reply("NEEDS_HUMAN", new { sourceId, authState = "BROWSER_NOT_READY", hasSavedSession, checkedAt = DateTimeOffset.Now },
                             new { code = "BROWSER_NOT_READY", message = "当前 WPF 进程没有可检查的浏览器页面；这不代表账号未登录。请先用 browser.window.status 检查当前 WPF 浏览器状态。", retryable = true, recoveryActions = new[] { "browser.open", "auth.login.start" } },
                             "browser.window.status", "browser.open", "auth.login.start");
                         var state = await GetAuthStateAsync(page, platform);
                         return Reply("SUCCESS", new { sourceId, authState = state, hasSavedSession, checkedAt = DateTimeOffset.Now, pageUrl = SafePageUrl(page.Url) }, null,
-                            state == "AUTHENTICATED" ? new[] { "jobs.search", "jobs.detail", "application.decide", "application.prepare", "application.status", "browser.snapshot" } : new[] { "auth.login.start", "browser.snapshot" });
+                            state == "AUTHENTICATED"
+                                ? ResolveBrowserOperations(sourceId) is IJobPlatformSearchOperations
+                                    ? new[] { "jobs.search", "jobs.detail", "application.decide", "application.prepare", "application.status", "browser.snapshot" }
+                                    : new[] { "auth.status", "browser.snapshot", "browser.close" }
+                                : new[] { "auth.login.start", "browser.snapshot" });
                     }
 
                     case "auth.login.start":
                     {
                         var sourceId = ReadString(arguments, "sourceId")?.ToLowerInvariant();
-                        if (!TryResolvePlatform(sourceId, out var platform)) return Fail("UNSUPPORTED_SOURCE", "sourceId 仅支持 zhilian、job51。");
+                        if (sourceId is "yupao" or "boss")
+                        {
+                            var browser = ResolveChromePlatform(sourceId)!;
+                            Process.Start(new ProcessStartInfo(browser.HomeUrl) { UseShellExecute = true });
+                            return Reply("NEEDS_HUMAN", new { sourceId, authState = "WAITING_USER" },
+                                new { code = "USER_ACTION_REQUIRED", message = $"请在 Chrome 登录{browser.Label}并点击扩展图标连接。", retryable = false, recoveryActions = new[] { "auth.status" } }, "auth.status");
+                        }
+                        if (!TryResolvePlatform(sourceId, out var platform)) return Fail("UNSUPPORTED_SOURCE", "该 sourceId 尚未接入当前 WPF 版本。");
                         // 优先复用当前页面已验证的会话，避免把已登录用户带回登录页。
                         var currentPage = TryGetCurrentBrowserPage();
                         if (currentPage != null && await GetAuthStateAsync(currentPage, platform) == "AUTHENTICATED")
@@ -1322,14 +1233,22 @@ namespace MonkeyJob
                             await PlaywrightUtil.InitAsync();
                             var restorePage = PlaywrightUtil.GetPageObject();
                             await PlaywrightUtil.LoadCookies(platform.CookiePath);
-                            await restorePage.GotoAsync(platform.HomeUrl, new()
+                            try
                             {
-                                WaitUntil = Microsoft.Playwright.WaitUntilState.DOMContentLoaded,
-                                Timeout = 15000
-                            });
+                                await restorePage.GotoAsync(platform.HomeUrl, new()
+                                {
+                                    WaitUntil = Microsoft.Playwright.WaitUntilState.DOMContentLoaded,
+                                    Timeout = 15000
+                                });
+                            }
+                            catch (Microsoft.Playwright.PlaywrightException) when (restorePage.IsClosed)
+                            {
+                                return PageClosed();
+                            }
                             var deadline = System.Diagnostics.Stopwatch.StartNew();
                             do
                             {
+                                if (restorePage.IsClosed) return PageClosed();
                                 if (await GetAuthStateAsync(restorePage, platform) == "AUTHENTICATED")
                                 {
                                     await PlaywrightUtil.SaveCookies(platform.CookiePath, restorePage, platform.Host);
@@ -1337,23 +1256,58 @@ namespace MonkeyJob
                                 }
                                 await Task.Delay(250);
                             } while (deadline.Elapsed < TimeSpan.FromSeconds(3));
+                            if (restorePage.IsClosed) return PageClosed();
                         }
 
                         controlStage = "auth.open_manual_login";
-                        var loginPage = await PlaywrightUtil.OpenBrowserForLogin(platform.LoginUrl, platform.CookiePath, diagnosticLog: message =>
-                            Dispatcher.BeginInvoke(() => AppendLog(message)), loadSavedCookies: false);
+                        Microsoft.Playwright.IPage loginPage;
+                        try
+                        {
+                            loginPage = await PlaywrightUtil.OpenBrowserForLogin(platform.LoginUrl, platform.CookiePath, diagnosticLog: message =>
+                                Dispatcher.BeginInvoke(() => AppendLog(message)), loadSavedCookies: false);
+                        }
+                        catch (Microsoft.Playwright.PlaywrightException) when (!PlaywrightUtil.IsReady)
+                        {
+                            return PageClosed();
+                        }
+                        if (loginPage.IsClosed) return PageClosed();
+
+                        object PageClosed()
+                        {
+                            PublishWorkbenchLoginState(sourceId, "PAGE_CLOSED");
+                            return Reply("NEEDS_HUMAN", new { sourceId, authState = "PAGE_CLOSED" },
+                                new { code = "PAGE_CLOSED", message = "打开登录页时页面已关闭，请检查浏览器。", retryable = false, recoveryActions = new[] { "browser.window.status" } },
+                                "browser.window.status");
+                        }
+                        PublishWorkbenchLoginState(sourceId, "WAITING_USER");
                         _ = Task.Run(async () =>
                         {
-                            var authenticated = await PlaywrightUtil.WaitForLogin(loginPage, platform.CookiePath, platform.Host, platform.AuthSelector);
-                            if (authenticated) Dispatcher.BeginInvoke(() => AppendLog($"{platform.DisplayName} 登录已通过页面标志确认，已保存该平台 Cookie。"));
+                            try
+                            {
+                                var authenticated = await PlaywrightUtil.WaitForLogin(loginPage, platform.CookiePath, platform.Host, platform.AuthSelector);
+                                if (authenticated) Dispatcher.BeginInvoke(() => AppendLog($"{platform.DisplayName} 登录已通过页面标志确认，已保存该平台 Cookie。"));
+                                var state = authenticated ? "AUTHENTICATED" : loginPage.IsClosed ? "PAGE_CLOSED" : "LOGIN_TIMEOUT";
+                                PublishWorkbenchLoginState(sourceId, state);
+                            }
+                            catch (IOException ex)
+                            {
+                                _logger.LogWarning(ex, "登录会话保存失败");
+                                PublishWorkbenchLoginState(sourceId, loginPage.IsClosed ? "PAGE_CLOSED" : "LOGIN_FAILED");
+                            }
                         });
                         return Reply("NEEDS_HUMAN", new { sessionId = _controlSessionId, sourceId, authState = "WAITING_USER", loginPageUrl = SafePageUrl(loginPage.Url) },
                             new { code = "USER_ACTION_REQUIRED", message = "请在 WPF 打开的浏览器中完成登录；CLI 不接收账号密码或验证码。", retryable = false, recoveryActions = new[] { "auth.status", "browser.snapshot" } },
                             "auth.status", "browser.snapshot", "browser.close");
 
-                        object Authenticated(Microsoft.Playwright.IPage page, string sessionSource) =>
-                            Reply("SUCCESS", new { sessionId = _controlSessionId, sourceId, authState = "AUTHENTICATED", sessionSource, pageUrl = SafePageUrl(page.Url) }, null,
-                                "auth.status", "browser.snapshot", "jobs.search", "jobs.detail", "application.status");
+                        object Authenticated(Microsoft.Playwright.IPage page, string sessionSource)
+                        {
+                            PublishWorkbenchLoginState(sourceId, "AUTHENTICATED");
+                            var allowedActions = ResolveBrowserOperations(sourceId) is IJobPlatformSearchOperations
+                                ? new[] { "auth.status", "browser.snapshot", "jobs.search", "jobs.detail", "application.prepare", "application.status" }
+                                : new[] { "auth.status", "browser.snapshot", "browser.close" };
+                            return Reply("SUCCESS", new { sessionId = _controlSessionId, sourceId, authState = "AUTHENTICATED", sessionSource, pageUrl = SafePageUrl(page.Url) }, null,
+                                allowedActions);
+                        }
                     }
 
                     default:
@@ -1426,7 +1380,7 @@ namespace MonkeyJob
         {
             PlatformId = platformId, CompanyName = NormalizeCompany(job.CompanyName, job.Location),
             JobName = job.Title, JobUrl = job.Url, Salary = job.Salary, Location = job.Location,
-            RecruiterName = "智联招聘 CLI 投递", AppliedAt = submittedAt.LocalDateTime
+            RecruiterName = $"{ResolvePlatform(job.SourceId)?.DisplayName ?? job.SourceId} CLI 投递", AppliedAt = submittedAt.LocalDateTime
         };
 
         private static void BringApprovalToFront(Window review)
@@ -1439,12 +1393,18 @@ namespace MonkeyJob
             review.Topmost = wasTopmost;
         }
 
-        private static IJobPlatformBrowserOperations? ResolveBrowserOperations(string? sourceId) => sourceId switch
-        {
-            "zhilian" => ZhilianService.Browser,
-            "job51" => Job51Service.Browser,
-            _ => null
-        };
+        // CLI 能力声明和工作台平台列表共用同一份平台注册表。
+        private static readonly IReadOnlyDictionary<string, IJobPlatformBrowserOperations> BrowserPlatforms =
+            new Dictionary<string, IJobPlatformBrowserOperations>(StringComparer.Ordinal)
+            {
+                ["zhilian"] = ZhilianService.Browser,
+                ["job51"] = Job51Service.Browser,
+                ["yupao"] = YupaoPlatform.Browser,
+                ["boss"] = BossService.Browser
+            };
+
+        private static IJobPlatformBrowserOperations? ResolveBrowserOperations(string? sourceId) =>
+            sourceId == null ? null : BrowserPlatforms.GetValueOrDefault(sourceId);
 
         private static PlatformBrowserSite? ResolvePlatform(string? sourceId) =>
             ResolveBrowserOperations(sourceId)?.Site;
@@ -1461,7 +1421,9 @@ namespace MonkeyJob
 
         private static string GetSourceId(string url) =>
             Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.Host.EndsWith("zhaopin.com", StringComparison.OrdinalIgnoreCase) ? "zhilian" :
-            Uri.TryCreate(url, UriKind.Absolute, out uri) && uri.Host.EndsWith("51job.com", StringComparison.OrdinalIgnoreCase) ? "job51" : "unknown";
+            Uri.TryCreate(url, UriKind.Absolute, out uri) && uri.Host.EndsWith("51job.com", StringComparison.OrdinalIgnoreCase) ? "job51" :
+            Uri.TryCreate(url, UriKind.Absolute, out uri) && uri.Host.EndsWith("yupao.com", StringComparison.OrdinalIgnoreCase) ? "yupao" :
+            Uri.TryCreate(url, UriKind.Absolute, out uri) && uri.Host.EndsWith("zhipin.com", StringComparison.OrdinalIgnoreCase) ? "boss" : "unknown";
 
         private static string? SafePageUrl(string url) => Uri.TryCreate(url, UriKind.Absolute, out var uri) &&
             uri.Scheme is "http" or "https" ? uri.GetLeftPart(UriPartial.Path) : url;
@@ -1511,127 +1473,22 @@ namespace MonkeyJob
         private async Task<StoredJob?> ResolveSearchCardAsync(SearchCardReference reference, CancellationToken cancellationToken)
         {
             var page = TryGetCurrentBrowserPage();
-            if (page == null || !ReferenceEquals(page, reference.Page) || page.Url != reference.PageUrl)
+            if (page == null || !ReferenceEquals(page, reference.Page) || page.Url != reference.PageUrl ||
+                ResolveBrowserOperations(reference.SourceId) is not IJobPlatformSearchOperations operations)
                 return null;
 
-            var card = page.Locator(reference.CardSelector).Nth(reference.Index);
-            var expectedText = reference.Card.GetProperty("text").GetString();
-            var title = reference.Card.GetProperty("title").GetString();
-            if (string.IsNullOrWhiteSpace(title) || string.IsNullOrWhiteSpace(expectedText))
-                return null;
+            var card = await operations.ResolveJobCardAsync(reference.Card, cancellationToken);
+            if (card == null) return null;
 
-            try
-            {
-                var sameCard = await card.EvaluateAsync<bool>("""
-                    (element, expected) => (element.innerText || element.textContent || '')
-                      .replace(/\s+/g, ' ').trim().slice(0, 1200) === expected
-                    """, expectedText, new() { Timeout = 2000 });
-                if (!sameCard) return null;
-
-                var previousUrl = await GetSelectedZhilianJobUrlAsync(page);
-                // 同名卡片存在时，右侧标题一致不足以证明当前选中的是这张卡片。
-                var titleMatches = page.Locator(reference.CardSelector).GetByText(title, new() { Exact = true });
-                var alreadySelected = await titleMatches.CountAsync() == 1 &&
-                    await HasZhilianSelectedTitleAsync(page, title) && !string.IsNullOrWhiteSpace(previousUrl);
-                if (!alreadySelected)
-                    await card.GetByText(title, new() { Exact = true }).ClickAsync(new() { Timeout = 2500 });
-
-                for (var attempt = 0; attempt < 10; attempt++)
-                {
-                    var url = await GetSelectedZhilianJobUrlAsync(page);
-                    if (Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps &&
-                        IsZhilianJobDetailUrl(uri) && (alreadySelected || !SameZhilianJobUrl(previousUrl, url)) &&
-                        await HasZhilianSelectedTitleAsync(page, title))
-                    {
-                        var saved = _applicationWorkflowStore.UpsertJob("zhilian", url, title, expectedText);
-                        saved.Salary = reference.Card.GetProperty("salary").GetString() ?? "";
-                        saved.Location = reference.Card.GetProperty("location").GetString() ?? "";
-                        saved.CompanyName = NormalizeCompany(reference.Card.GetProperty("company").GetString() ?? "", saved.Location);
-                        // 已核对右侧面板的身份，保留这份描述供独立详情页回源失败时使用。
-                        var description = page.Locator(".job-description__content:visible");
-                        if (await description.CountAsync() == 1 &&
-                            (await description.InnerTextAsync(new() { Timeout = 800 })).Trim() is { Length: > 0 } body)
-                            saved.Description = body;
-                        _applicationWorkflowStore.SaveJob(saved);
-                        return saved;
-                    }
-                    await Task.Delay(250, cancellationToken);
-                }
-            }
-            catch (Microsoft.Playwright.PlaywrightException)
-            {
-                // 列表已刷新或卡片不可操作时，不把引用指向另一个岗位。
-            }
-            catch (TimeoutException)
-            {
-                // 单个引用解析超时由调用方重新搜索。
-            }
-            return null;
-        }
-
-        /// <summary>根据当前页面选择智联投递入口，并验证目标岗位。</summary>
-        /// <summary>仅关闭已识别的智联消息入口图片导览。</summary>
-        private static async Task<bool> TryDismissZhilianMessageGuideAsync(Microsoft.Playwright.ILocator guideMask)
-        {
-            if (await guideMask.CountAsync() != 1)
-                return false;
-
-            var guide = guideMask.Locator("xpath=..");
-            if (await guide.Locator("img.im-message-entry-guide__img:visible").CountAsync() != 1)
-                return false;
-
-            try
-            {
-                // 该导览只有图片和背景遮罩。点遮罩左上角，避开图片和底层的操作按钮。
-                await guideMask.ClickAsync(new() { Position = new() { X = 12, Y = 12 }, Timeout = 1500 });
-                await guideMask.First.WaitForAsync(new() { State = Microsoft.Playwright.WaitForSelectorState.Hidden, Timeout = 2000 });
-                return true;
-            }
-            catch (TimeoutException)
-            {
-                return false;
-            }
-            catch (Microsoft.Playwright.PlaywrightException)
-            {
-                return false;
-            }
-        }
-
-        // 仅使用列表外可见的详情标题，避免把左侧卡片本身误认成已更新的面板。
-        private static async Task<bool> HasZhilianSelectedTitleAsync(Microsoft.Playwright.IPage page, string expectedTitle) =>
-            await page.EvaluateAsync<bool>("""
-                expected => {
-                  const norm = value => (value || '').replace(/\s+/g, ' ').trim();
-                  const titles = document.querySelectorAll('.job-detail-summary__title-text, .job-detail-summary__title, h1.summary-plane__title, h3.summary-plane__title');
-                  return Array.from(titles).some(node => node.getClientRects().length > 0 && norm(node.innerText) === norm(expected));
-                }
-                """, expectedTitle);
-
-        private static async Task<string> GetSelectedZhilianJobUrlAsync(Microsoft.Playwright.IPage page) =>
-            await page.EvaluateAsync<string>("""
-                () => {
-                  const detail=document.querySelector('.job-description__content');
-                  const roots=[detail, detail?.parentElement, document];
-                  for(const root of roots) {
-                    if(!root)continue;
-                    const anchors=Array.from(root.querySelectorAll("a[href*='/jobdetail/'],a[href*='/job_detail/']"));
-                    for(const anchor of anchors) {
-                      try {
-                        const url=new URL(anchor.getAttribute('href'),location.href);
-                        if(/(^|\.)zhaopin\.com$/i.test(url.hostname)&&/(^|\/)(jobdetail|job_detail)\//i.test(url.pathname))return url.href;
-                      } catch {}
-                    }
-                  }
-                  return '';
-                }
-                """);
-
-        private static bool SameZhilianJobUrl(string? left, string? right)
-        {
-            if (!Uri.TryCreate(left, UriKind.Absolute, out var leftUri) || !Uri.TryCreate(right, UriKind.Absolute, out var rightUri))
-                return false;
-            return leftUri.Host.Equals(rightUri.Host, StringComparison.OrdinalIgnoreCase) &&
-                   leftUri.AbsolutePath.Equals(rightUri.AbsolutePath, StringComparison.OrdinalIgnoreCase);
+            // 平台返回已核对的卡片身份，控制层在此分配稳定 ID 并写入缓存。
+            var saved = _applicationWorkflowStore.UpsertJob(reference.SourceId, card.Url, card.Title, card.Text);
+            saved.Salary = card.Salary;
+            saved.Location = card.Location;
+            saved.CompanyName = NormalizeCompany(card.Company, card.Location);
+            if (!string.IsNullOrWhiteSpace(card.Description))
+                saved.Description = card.Description;
+            _applicationWorkflowStore.SaveJob(saved);
+            return saved;
         }
 
         private static async Task<bool> ClickUniqueVisibleTextAsync(Microsoft.Playwright.IPage page, string text)

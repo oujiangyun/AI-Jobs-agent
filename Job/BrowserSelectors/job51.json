@@ -1,18 +1,75 @@
 {
   "schemaVersion": 1,
-  "version": "1.0.0",
+  "version": "1.1.0",
   "platform": "job51",
+  "login": {
+    "authenticatedIndicator": "a:has-text('在线简历')",
+    "statusContainer": ".user-info"
+  },
   "search": {
-    "resultContainer": "div.joblist",
-    "resultItem": "div.joblist>div.joblist-item",
+    "resultContainer": ".joblist",
+    "resultItem": ".joblist-item",
     "fields": {
       "title": [
-        "[class*='jname text-cut']"
+        ".jname.text-cut"
       ],
       "company": [
-        "[class*='cname text-cut']"
+        "span.cname.text-cut"
+      ],
+      "salary": [
+        "span.sal.text-cut"
+      ],
+      "location": [
+        ".joblist-item-jobinfo .area > .shrink-0"
+      ],
+      "tags": [
+        ".joblist-item-tags .tag"
       ]
     },
-    "emptyState": []
+    "cardMetadata": {
+      "selector": "div[sensorsname='JobShortExposure'][sensorsdata]",
+      "attribute": "sensorsdata",
+      "fields": {
+        "externalJobId": "jobId",
+        "title": "jobTitle",
+        "salary": "jobSalary",
+        "location": "jobArea",
+        "experience": "jobYear",
+        "education": "jobDegree"
+      }
+    },
+    "emptyState": [],
+    "applyButton": ".btn.apply",
+    "applyReceipt": ".success-header",
+    "attachmentPicker": {
+      "list": ".attachment_list",
+      "item": ".attachment_item",
+      "name": ".option > .name",
+      "radio": ".radio",
+      "selectedRadio": ".radio.selected",
+      "sendContainer": "xpath=ancestor::*[not(self::body or self::html) and .//button[normalize-space(.)='发送']][1]",
+      "sendButton": "button.el-button.el-button--primary:has(span:text-is('发送'))"
+    },
+    "latestSort": "[event-type='16']",
+    "pagination": {
+      "input": "#jump_page",
+      "jumpButton": "#app > div > div.post > div > div > div.j_result > div > div:nth-child(2) > div > div.bottom-page > div > div > span.jumpPage"
+    }
+  },
+  "detail": {
+    "urlTemplates": {
+      "广州·番禺区": "https://jobs.51job.com/guangzhou-pyq/{jobId}.html"
+    },
+    "fields": {
+      "title": "h1",
+      "company": "a.com_name p",
+      "salary": "div.cn > strong",
+      "description": "div.bmsg.job_msg.inbox"
+    },
+    "applyButton": "a.but_sq"
+  },
+  "verification": {
+    "pageTitle": "滑动验证页面",
+    "indicator": "p.waf-nc-title"
   }
 }

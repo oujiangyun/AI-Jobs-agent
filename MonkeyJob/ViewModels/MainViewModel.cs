@@ -267,6 +267,19 @@ namespace MonkeyJob.ViewModels
             }
         }
 
+        private string _job51PreferredAttachmentName = "";
+
+        public string Job51PreferredAttachmentName
+        {
+            get => _job51PreferredAttachmentName;
+            set
+            {
+                if (_job51PreferredAttachmentName == value) return;
+                _job51PreferredAttachmentName = value;
+                OnPropertyChanged();
+            }
+        }
+
         public void LoadFromConfig(AppConfig config)
         {
             if (config == null) throw new ArgumentNullException(nameof(config));
@@ -289,6 +302,7 @@ namespace MonkeyJob.ViewModels
             SayHi = config.Boss.SayHi ?? "您好，我对贵公司的这个岗位很感兴趣，希望能有机会进一步沟通。";
 
             FilterKeywords = string.Join(",", config.FilterKeywords);
+            Job51PreferredAttachmentName = config.Job51.PreferredAttachmentName ?? "";
         }
 
         public void ApplyToConfig(AppConfig config)

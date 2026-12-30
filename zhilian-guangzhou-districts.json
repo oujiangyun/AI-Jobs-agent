@@ -1,0 +1,127 @@
+{
+    "title": "zhilian-guangzhou-districts",
+    "steps": [
+        {
+            "type": "setViewport",
+            "width": 1920,
+            "height": 1080,
+            "deviceScaleFactor": 1,
+            "isMobile": false,
+            "hasTouch": false,
+            "isLandscape": false
+        },
+        {
+            "type": "navigate",
+            "url": "https://www.zhaopin.com/jobs/?pageMode=search&kw=%E7%95%AA%E7%A6%BA+AI+Agent&jl=763&re=2052",
+            "assertedEvents": [
+                {
+                    "type": "navigation",
+                    "url": "https://www.zhaopin.com/jobs/?pageMode=search&kw=%E7%95%AA%E7%A6%BA+AI+Agent&jl=763&re=2052",
+                    "title": "广州热门职位招聘 2026年热门职位招聘信息-智联招聘"
+                }
+            ]
+        },
+        {
+            "type": "click",
+            "target": "main",
+            "selectors": [
+                [
+                    "div.filter-region-box span.filter-select-box__label"
+                ],
+                [
+                    "xpath///*[@id=\"root\"]/div[2]/div/div/div[3]/div[1]/div[1]/div[1]/span[2]"
+                ],
+                [
+                    "pierce/div.filter-region-box span.filter-select-box__label"
+                ]
+            ],
+            "offsetY": 6,
+            "offsetX": 22
+        },
+        {
+            "type": "click",
+            "target": "main",
+            "selectors": [
+                [
+                    "div:nth-of-type(7) > li"
+                ],
+                [
+                    "xpath//html/body/div[2]/div/div/div[2]/div/div[3]/div/div[1]/ul/div[7]/li"
+                ],
+                [
+                    "pierce/div:nth-of-type(7) > li"
+                ]
+            ],
+            "offsetY": 22,
+            "offsetX": 47
+        },
+        {
+            "type": "click",
+            "target": "main",
+            "selectors": [
+                [
+                    "div.filter-region-box span.filter-select-box__label"
+                ],
+                [
+                    "xpath///*[@id=\"root\"]/div[2]/div/div/div[3]/div[1]/div[1]/div[1]/span[2]"
+                ],
+                [
+                    "pierce/div.filter-region-box span.filter-select-box__label"
+                ]
+            ],
+            "offsetY": 9,
+            "offsetX": 1
+        },
+        {
+            "type": "click",
+            "target": "main",
+            "selectors": [
+                [
+                    "div:nth-of-type(8) > li"
+                ],
+                [
+                    "xpath//html/body/div[2]/div/div/div[2]/div/div[3]/div/div[1]/ul/div[8]/li"
+                ],
+                [
+                    "pierce/div:nth-of-type(8) > li"
+                ]
+            ],
+            "offsetY": 17,
+            "offsetX": 55
+        },
+        {
+            "type": "click",
+            "target": "main",
+            "selectors": [
+                [
+                    "div.filter-region-box span.filter-select-box__label"
+                ],
+                [
+                    "xpath///*[@id=\"root\"]/div[2]/div/div/div[3]/div[1]/div[1]/div[1]/span[2]"
+                ],
+                [
+                    "pierce/div.filter-region-box span.filter-select-box__label"
+                ]
+            ],
+            "offsetY": 5,
+            "offsetX": 27
+        },
+        {
+            "type": "click",
+            "target": "main",
+            "selectors": [
+                [
+                    "div:nth-of-type(3) > li"
+                ],
+                [
+                    "xpath//html/body/div[2]/div/div/div[2]/div/div[3]/div/div[1]/ul/div[3]/li"
+                ],
+                [
+                    "pierce/div:nth-of-type(3) > li"
+                ]
+            ],
+            "offsetY": 19,
+            "offsetX": 51
+        }
+    ]
+}

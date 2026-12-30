@@ -1,3 +1,4 @@
+using System.Text.Json;
 using JobsManage.AI;
 using JobsManage.Models;
 using JobsManage.Services;
@@ -19,6 +20,9 @@ namespace MonkeyJob
     /// </summary>
     public partial class MainWindow : Window
     {
+        private const string AiModelSettingKey = "AI.ModelConnection";
+        private sealed record AiModelConnection(string? BaseUrl, string? ApiKey, string? Model);
+        private const string Job51AttachmentSettingKey = "Job51.PreferredAttachmentName";
         private AppConfig? _appConfig;
         private IJobPlatformManager? _platformManager;
         private ConfigManager? _configManager;
@@ -42,6 +46,7 @@ namespace MonkeyJob
 
             _viewModel = new MainViewModel();
             DataContext = _viewModel;
+            InitializeWorkbenchPlatforms();
 
             // 初始化UI控件引用
             InitializeUIControls();
@@ -58,12 +63,12 @@ namespace MonkeyJob
             // 使用注入的 DataManager
             _dataManager = dataManager;
 
-
+        
 
             // 初始化其他服务（不包括 DataManager）
             InitializeServices();
 
-            _controlServer = new LocalControlServer(HandleControlRequestAsync, message =>
+            _controlServer = new LocalControlServer(HandleCliRequestAsync, message =>
                 Dispatcher.BeginInvoke(() => AppendLog(message)));
             _controlServer.Start();
             AppendLog($"本地 AI 控制服务已启动（sessionId: {_controlSessionId}）");
@@ -74,10 +79,10 @@ namespace MonkeyJob
             };
 
            // var aiSeverce2 = new AIService2();
-
+          
 
             // 加载配置和更新UI
-            _ = Task.Run(async () =>
+            var configInitialization = Task.Run(async () =>
             {
                 await LoadConfigAsync();
                 await SyncConfirmedCliHistoryOnStartupAsync();
@@ -89,55 +94,67 @@ namespace MonkeyJob
                 });
             });
 
-            // 在UI完全加载后再初始化聊天助手
-            this.Loaded += async (s, e) =>
+            // 画像功能独立初始化，等待配置完成后再读取已保存的画像。
+            Loaded += async (_, _) =>
             {
                 try
                 {
-                    // 等待配置加载完成
-                    while (_appConfig == null)
-                    {
-                        await Task.Delay(100);
-                    }
+                    await configInitialization;
+                    if (_resumeProfileAIService != null || _appConfig == null)
+                        return;
 
-                    // 获取当前选择的角色
-                    var roleCombo = FindName("cmbChatRole") as System.Windows.Controls.ComboBox;
-                    string selectedRole = "求职助手"; // 默认值
-                    if (roleCombo?.SelectedItem != null)
-                    {
-                        if (roleCombo.SelectedItem is System.Windows.Controls.ComboBoxItem comboBoxItem)
-                        {
-                            selectedRole = comboBoxItem.Content?.ToString() ?? "求职助手";
-                        }
-                        else
-                        {
-                            selectedRole = roleCombo.SelectedItem.ToString() ?? "求职助手";
-                        }
-                    }
-
-                    // 初始化AI聊天助手
-                    var repository = _dataManager?.GetRepository();
-                    if (repository == null)
-                    {
-                        throw new InvalidOperationException("无法获取数据库仓储服务");
-                    }
-                    _aiChatHelper = new AIChatHelper(this, _appConfig, repository, selectedRole);
-                    InitializeChatInterface();
-                    _resumeProfileAIService = new CSharpAIService("简历画像", _appConfig.AI);
-                    var savedProfile = await _resumeProfileAIService.GetCurrentResumeProfileAsync();
-                    if (!string.IsNullOrWhiteSpace(savedProfile))
-                    {
-                        txtResumeProfile.Text = savedProfile;
-                        lblResumeProfileInfo.Text = "已加载数据库中的当前画像；修改后点击保存即可更新。";
-                    }
-                    AppendLog("AI聊天助手初始化完成");
+                    if (!InitializeResumeProfileService(_appConfig.AI)) return;
+                    await LoadSavedProfileAsync();
                 }
                 catch (Exception ex)
                 {
-                    _logger.LogError(ex, "AI聊天助手初始化失败");
-                    AppendLog($"AI聊天助手初始化失败: {ex.Message}");
+                    _logger.LogError(ex, "简历画像初始化失败");
+                    AppendLog($"简历画像初始化失败: {ex.Message}");
                 }
             };
+        }
+
+        private bool InitializeResumeProfileService(AIConfig ai)
+        {
+            var previous = _resumeProfileAIService;
+            _resumeProfileAIService = null;
+            try
+            {
+                if (string.IsNullOrWhiteSpace(ai.ApiKey))
+                {
+                    AppendLog("请在设置中填写 API 密钥并保存配置，以启用画像匹配。");
+                    return false;
+                }
+                if (string.IsNullOrWhiteSpace(ai.Model) || !Uri.TryCreate(ai.BaseUrl, UriKind.Absolute, out var endpoint)
+                    || endpoint.Scheme is not ("http" or "https"))
+                {
+                    AppendLog("请检查 API 地址和模型名称，再保存配置。");
+                    return false;
+                }
+                _resumeProfileAIService = new CSharpAIService("简历画像", ai);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning("简历画像服务初始化失败：{Type}", ex.GetType().Name);
+                AppendLog($"简历画像服务初始化失败（{ex.GetType().Name}），请检查模型配置。");
+                return false;
+            }
+            finally
+            {
+                previous?.Dispose();
+            }
+        }
+
+        private async Task LoadSavedProfileAsync()
+        {
+            var service = _resumeProfileAIService;
+            if (service == null || !string.IsNullOrWhiteSpace(txtResumeProfile.Text)) return;
+            var savedProfile = await service.GetCurrentResumeProfileAsync();
+            if (service != _resumeProfileAIService || !string.IsNullOrWhiteSpace(txtResumeProfile.Text)
+                || string.IsNullOrWhiteSpace(savedProfile)) return;
+            txtResumeProfile.Text = savedProfile;
+            lblResumeProfileInfo.Text = "已加载数据库中的当前画像；修改后点击保存即可更新。";
         }
 
         private void InitializeUIControls()
@@ -187,6 +204,32 @@ namespace MonkeyJob
                 }
 
                 _appConfig = await _configManager.LoadConfigAsync();
+                _appConfig.Job51 ??= new Job51Config();
+                var legacyAttachmentName = _appConfig.Job51.PreferredAttachmentName;
+                // 自主投递只使用从数据库加载或成功写入的偏好。
+                _appConfig.Job51.PreferredAttachmentName = "";
+                try
+                {
+                    var repository = _dataManager?.GetRepository() ?? throw new InvalidOperationException("数据库未初始化");
+                    var name = await repository.GetSettingAsync(Job51AttachmentSettingKey);
+                    if (name is null)
+                    {
+                        var legacyPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                            "AIJobsAgent", "job51-default-attachment.txt");
+                        var legacyValue = File.Exists(legacyPath) ? await File.ReadAllTextAsync(legacyPath) : legacyAttachmentName;
+                        await repository.SaveSettingAsync(Job51AttachmentSettingKey, legacyValue?.Trim() ?? "", overwrite: false);
+                        name = await repository.GetSettingAsync(Job51AttachmentSettingKey);
+                    }
+                    _appConfig.Job51.PreferredAttachmentName = name ?? "";
+                }
+                catch (Exception ex)
+                {
+                    var message = $"读取 51job 默认附件失败：{ex.Message}";
+                    await Dispatcher.InvokeAsync(() => job51AttachmentSaveStatus.Text = message);
+                    AppendLog(message);
+                }
+
+                await LoadAiModelConnectionAsync();
 
                 // 验证配置
                 var validationResult = _configManager.ValidateConfig(_appConfig);
@@ -226,6 +269,35 @@ namespace MonkeyJob
                         MessageBoxButton.OK,
                         MessageBoxImage.Error);
                 });
+            }
+        }
+
+        private async Task LoadAiModelConnectionAsync()
+        {
+            var ai = _appConfig!.AI ??= new AIConfig();
+            try
+            {
+                var repository = _dataManager?.GetRepository() ?? throw new InvalidOperationException("数据库未初始化");
+                var value = await repository.GetSettingAsync(AiModelSettingKey);
+                if (value is null)
+                {
+                    // 首次升级仅迁移旧地址和模型。旧密钥需要在服务商后台撤销。
+                    var initial = new AiModelConnection(ai.BaseUrl, null, ai.Model);
+                    await repository.SaveSettingAsync(AiModelSettingKey, JsonSerializer.Serialize(initial), overwrite: false);
+                    value = await repository.GetSettingAsync(AiModelSettingKey);
+                }
+
+                var connection = JsonSerializer.Deserialize<AiModelConnection>(value ?? "null")
+                    ?? throw new InvalidOperationException("模型配置记录为空");
+                ai.BaseUrl = connection.BaseUrl;
+                ai.ApiKey = connection.ApiKey;
+                ai.Model = connection.Model;
+            }
+            catch (Exception ex)
+            {
+                ai.ApiKey = null;
+                _logger.LogWarning("读取数据库模型配置失败（{ErrorType}）", ex.GetType().Name);
+                AppendLog("读取数据库模型配置失败，请检查数据库后重试。");
             }
         }
 
@@ -485,6 +557,32 @@ namespace MonkeyJob
 
                 if (_configManager != null && _appConfig != null)
                 {
+                    var attachmentName = _viewModel.Job51PreferredAttachmentName.Trim();
+                    try
+                    {
+                        // 先独立保存附件，其他配置的校验失败时也能保留本次输入。
+                        var repository = _dataManager?.GetRepository() ?? throw new InvalidOperationException("数据库未初始化");
+                        await repository.SaveSettingAsync(Job51AttachmentSettingKey, attachmentName);
+                        _appConfig.Job51.PreferredAttachmentName = attachmentName;
+                        job51AttachmentSaveStatus.Text = attachmentName.Length == 0
+                            ? "默认附件已清空。" : $"已保存默认附件「{attachmentName}」。";
+                    }
+                    catch (Exception ex)
+                    {
+                        job51AttachmentSaveStatus.Text = $"保存 51job 默认附件失败：{ex.Message}";
+                        AppendLog(job51AttachmentSaveStatus.Text);
+                    }
+
+                    // 一条记录保存三个字段，避免只写入其中一部分。
+                    var settingsRepository = _dataManager?.GetRepository() ?? throw new InvalidOperationException("数据库未初始化");
+                    var ai = _appConfig.AI;
+                    var modelConnection = new AiModelConnection(ai.BaseUrl, ai.ApiKey, ai.Model);
+                    await settingsRepository.SaveSettingAsync(AiModelSettingKey, JsonSerializer.Serialize(modelConnection));
+                    if (InitializeResumeProfileService(ai))
+                    {
+                        AppendLog("已更新 AI 服务，可使用画像匹配。");
+                        await LoadSavedProfileAsync();
+                    }
                     await _configManager.SaveConfigAsync(_appConfig);
                     AppendLog("配置保存成功");
                 }
@@ -513,10 +611,7 @@ namespace MonkeyJob
             {
                 _viewModel.AppendLog(message);
 
-                if (txtLog != null)
-                {
-                    txtLog.ScrollToEnd();
-                }
+                workbenchLog?.ScrollToEnd();
             });
         }
 
@@ -610,12 +705,13 @@ namespace MonkeyJob
             }
         }
 
+       
 
-
-
+       
 
         protected override void OnClosed(EventArgs e)
         {
+            _chromeBridge.Dispose();
             try
             {
                 _cancellationTokenSource?.Cancel();
@@ -700,7 +796,7 @@ namespace MonkeyJob
                 var platformName = GetSelectedPlatformNameFromComboBox();
                 AppendLog($"加载平台数据详情: {platformName}");
 
-
+              
                 // Load full platform data
                 var platformData = await _dataManager.LoadPlatformDataAsync(platformName);
 

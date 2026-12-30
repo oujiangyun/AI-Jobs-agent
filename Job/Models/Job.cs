@@ -79,6 +79,7 @@ public enum JobMatchStatus
 
 public sealed record JobMatchResult(JobMatchStatus Status, string Reason, string Greeting = "", int? ErrorCode = null)
 {
+    public int? FitLevel { get; init; }
     public bool StopsBatch => Status is JobMatchStatus.MissingResumeProfile
         or JobMatchStatus.ModelUnavailable or JobMatchStatus.ModelConfigurationError
         or JobMatchStatus.InvalidModelResponse or JobMatchStatus.InternalError;

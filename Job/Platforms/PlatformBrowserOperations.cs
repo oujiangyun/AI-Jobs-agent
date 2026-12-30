@@ -41,6 +41,14 @@ internal class PlatformBrowserOperations(Func<PlatformBrowserSite> getSite) : IJ
             }
             catch (PlaywrightException) { }
         }
+        if (platform.Host.Equals("yupao.com", StringComparison.OrdinalIgnoreCase))
+        {
+            try
+            {
+                return await YupaoPlatform.RequiresLoginAsync(page, uri) ? "NEEDS_LOGIN" : "UNKNOWN";
+            }
+            catch (PlaywrightException) { return "UNKNOWN"; }
+        }
         if (uri.AbsolutePath.Contains("login", StringComparison.OrdinalIgnoreCase) ||
             uri.AbsolutePath.Contains("auth", StringComparison.OrdinalIgnoreCase)) return "NEEDS_LOGIN";
         try

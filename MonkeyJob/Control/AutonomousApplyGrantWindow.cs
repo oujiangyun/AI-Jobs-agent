@@ -9,7 +9,7 @@ internal sealed class AutonomousApplyGrantWindow : Window
 {
     public int SubmissionLimit { get; private set; }
 
-    public AutonomousApplyGrantWindow(int durationMinutes)
+    public AutonomousApplyGrantWindow(int durationMinutes, string? job51Attachment)
     {
         Title = "授权 AI 自主投递";
         Width = 460;
@@ -18,9 +18,12 @@ internal sealed class AutonomousApplyGrantWindow : Window
         WindowStartupLocation = WindowStartupLocation.CenterOwner;
 
         var root = new StackPanel { Margin = new Thickness(20) };
+        var attachmentDescription = string.IsNullOrWhiteSpace(job51Attachment)
+            ? "51job 将在保存默认附件后可用。"
+            : $"51job 当前配置的附件是「{job51Attachment}」。";
         root.Children.Add(new TextBlock
         {
-            Text = $"允许当前 Windows 用户的本地 CLI 在 {durationMinutes} 分钟内使用智联默认在线简历自主投递。你可以随时撤销，关闭 WPF 后授权失效。",
+            Text = $"允许当前 Windows 用户的本地 CLI 在 {durationMinutes} 分钟内自主投递智联和 51job。两个平台共用本次额度。智联使用默认在线简历，51job 使用设置中的默认附件。{attachmentDescription}你可以随时撤销，关闭 WPF 后授权失效。",
             TextWrapping = TextWrapping.Wrap
         });
 

@@ -17,8 +17,10 @@ if (args.Length == 1 && args[0] == "capabilities")
         aiInstructions = "../AI-CLI-操作指南.md",
         commands = new[] { "app status", "execute --stdin", "execute --input-file request.json" },
         operations = PipeProtocol.Operations,
-        sources = new[] { "zhilian", "job51" },
-        supportedSourcesByOperation = new { jobsSearch = new[] { "zhilian" }, jobsDetail = new[] { "zhilian" }, applications = new[] { "zhilian" } }
+        sources = new[] { "zhilian", "job51", "yupao", "boss" },
+        supportedSourcesByOperation = new { auth = new[] { "zhilian", "job51", "yupao", "boss" }, jobsSearch = new[] { "zhilian", "job51", "yupao", "boss" }, jobsDetail = new[] { "zhilian", "yupao", "boss" }, applications = new[] { "zhilian", "job51" } },
+        discoverySources = JobsManage.Discovery.JobBoardCatalog.SupportedSources,
+        offlineCommands = new[] { "jobs discover --source greenhouse --board gitlab --limit 10" }
     }, json));
     return 0;
 }
@@ -30,6 +32,7 @@ if (args.Length == 0 || args[0] is "help" or "--help")
         status = "SUCCESS",
         aiInstructions = "../AI-CLI-操作指南.md",
         wpfControl = new[] { "capabilities", "app status", "execute --stdin", "execute --input-file request.json" },
+        discovery = new[] { "jobs discover --source greenhouse --board gitlab --limit 10", "jobs discover --source lever --board leverdemo --full" },
         legacyStandaloneBrowser = new[] { "browser open --url https://example.com", "browser session", "browser snapshot", "resume set --file PATH --resume-id default", "resume get --resume-id default", "jobs analyze --job-id ID --file analysis.json" }
     }, json));
     return 0;
@@ -104,6 +107,12 @@ if (args.Length >= 1 && args[0] == "execute")
     return response.ExitCode;
 }
 
+// 非平台来源的发现：纯 HTTP 拉取公开 ATS board，不经过 WPF、不需要登录态。
+if (args.Length >= 2 && args[0] == "jobs" && args[1] == "discover")
+{
+    return await DiscoverJobsAsync(args, json);
+}
+
 if (args.Length >= 1 && args[0] == "application")
 {
     Console.WriteLine(JsonSerializer.Serialize(new
@@ -132,6 +141,194 @@ catch (Exception) { result = new { status = "FAILED", code = "OPERATION_FAILED",
 if (!(browserSession && ReferenceEquals(result, Runner.SessionFinished)))
     Console.WriteLine(JsonSerializer.Serialize(result, json));
 return exit;
+
+/// <summary>
+/// jobs discover：直接拉取公开 ATS board（Greenhouse / Lever），不依赖 WPF 与登录态。
+/// 输出默认只带摘要；--full 或 --out 才带上 JD 正文，避免长文本灌进模型上下文。
+/// </summary>
+async Task<int> DiscoverJobsAsync(string[] arguments, JsonSerializerOptions jsonOptions)
+{
+    string Option(string key)
+    {
+        var index = Array.IndexOf(arguments, "--" + key);
+        return index >= 0 && index + 1 < arguments.Length ? arguments[index + 1] : "";
+    }
+
+    void PrintError(string code, string message, int exitCode = 2)
+    {
+        Console.WriteLine(JsonSerializer.Serialize(new { status = "FAILED", code, message }, jsonOptions));
+    }
+
+    var source = Option("source");
+    var boardsText = Option("board") is { Length: > 0 } singleBoard ? singleBoard : Option("boards");
+    if (source.Length == 0 || boardsText.Length == 0)
+    {
+        PrintError("INVALID_ARGUMENT", "用法：jobs discover --source greenhouse --board gitlab [--limit 10] [--max-age-days 30] [--full] [--out FILE]");
+        return 2;
+    }
+
+    var limit = 10;
+    if (Option("limit") is { Length: > 0 } limitText)
+    {
+        if (!int.TryParse(limitText, out var parsedLimit) || parsedLimit is < 1 or > 200)
+        {
+            PrintError("INVALID_ARGUMENT", "--limit 需要 1–200 的整数。");
+            return 2;
+        }
+        limit = parsedLimit;
+    }
+
+    int? maxAgeDays = null;
+    if (Option("max-age-days") is { Length: > 0 } ageText)
+    {
+        if (!int.TryParse(ageText, out var parsedAge) || parsedAge is < 1 or > 3650)
+        {
+            PrintError("INVALID_ARGUMENT", "--max-age-days 需要 1–3650 的整数。");
+            return 2;
+        }
+        maxAgeDays = parsedAge;
+    }
+
+    var includeFull = arguments.Contains("--full");
+    var outputPath = Option("out");
+
+    JobsManage.Discovery.IJobBoardClient client;
+    try
+    {
+        client = JobsManage.Discovery.JobBoardCatalog.Create(source);
+    }
+    catch (JobsManage.Discovery.JobBoardFetchException ex)
+    {
+        PrintError(ex.Code, ex.Message);
+        return 2;
+    }
+
+    var boards = boardsText
+        .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+        .Distinct(StringComparer.OrdinalIgnoreCase)
+        .ToArray();
+
+    var leads = new List<JobsManage.Discovery.JobLead>();
+    var warnings = new List<string>();
+    var failures = new List<object>();
+    var fetchedAt = DateTimeOffset.UtcNow;
+
+    foreach (var board in boards)
+    {
+        try
+        {
+            var snapshot = await client.FetchAsync(board);
+            leads.AddRange(snapshot.Leads);
+            warnings.AddRange(snapshot.Warnings.Select(warning => $"{board}: {warning}"));
+        }
+        catch (JobsManage.Discovery.JobBoardFetchException ex)
+        {
+            failures.Add(new
+            {
+                board,
+                code = ex.Code,
+                message = ex.Message,
+                retryable = ex.Retryable,
+                retryAfterSeconds = ex.RetryAfterSeconds
+            });
+        }
+    }
+
+    if (leads.Count == 0)
+    {
+        Console.WriteLine(JsonSerializer.Serialize(new
+        {
+            status = failures.Count > 0 ? "FAILED" : "SUCCESS",
+            source = client.SourceName,
+            boards,
+            totalFound = 0,
+            returned = 0,
+            failures = failures.ToArray(),
+            warnings = warnings.ToArray()
+        }, jsonOptions));
+        return failures.Count > 0 ? 1 : 0;
+    }
+
+    var deduped = JobsManage.Discovery.JobBoardCatalog.Deduplicate(leads);
+    var duplicatesCollapsed = leads.Count - deduped.Count;
+    var undated = deduped.Count(lead => lead.PostedAt == null);
+    IEnumerable<JobsManage.Discovery.JobLead> filtered = deduped;
+    if (maxAgeDays is > 0)
+    {
+        var cutoff = DateTimeOffset.UtcNow.AddDays(-maxAgeDays.Value);
+        filtered = deduped.Where(lead => lead.PostedAt == null || lead.PostedAt >= cutoff);
+        if (undated > 0) warnings.Add($"{undated} 条岗位没有发布时间，已保留（无法判断是否过期）。");
+        if (client.SourceName == "greenhouse")
+            warnings.Add("greenhouse 的 postedAt 是更新时间，--max-age-days 只能作为粗筛。");
+    }
+
+    var ordered = filtered
+        .OrderByDescending(lead => lead.PostedAt ?? DateTimeOffset.MinValue)
+        .ThenBy(lead => lead.Title, StringComparer.Ordinal)
+        .ToList();
+    var selected = ordered.Take(limit).ToList();
+
+    string? archived = null;
+    if (outputPath.Length > 0)
+    {
+        try
+        {
+            var fullPath = Path.GetFullPath(outputPath);
+            var directory = Path.GetDirectoryName(fullPath);
+            if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
+            // 归档带上全部正文，便于人工核对与后续抽取；标准输出仍保持精简。
+            await File.WriteAllTextAsync(fullPath, JsonSerializer.Serialize(new
+            {
+                source = client.SourceName,
+                boards,
+                fetchedAt,
+                totalFound = leads.Count,
+                uniqueCount = deduped.Count,
+                returned = ordered.Count,
+                leads = ordered
+            }, new JsonSerializerOptions(jsonOptions) { WriteIndented = true }));
+            archived = fullPath;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            warnings.Add("归档文件写入失败，结果仅在标准输出中。");
+        }
+    }
+
+    Console.WriteLine(JsonSerializer.Serialize(new
+    {
+        status = "SUCCESS",
+        source = client.SourceName,
+        boards,
+        fetchedAt,
+        totalFound = leads.Count,
+        uniqueCount = deduped.Count,
+        duplicatesCollapsed,
+        returned = selected.Count,
+        maxAgeDays,
+        archived,
+        failures = failures.ToArray(),
+        warnings = warnings.ToArray(),
+        leads = selected.Select(lead => new
+        {
+            lead.SourceId,
+            lead.ExternalId,
+            lead.Company,
+            lead.Title,
+            lead.Location,
+            lead.Remote,
+            lead.PostedAt,
+            lead.TimestampKind,
+            lead.Url,
+            lead.Fingerprint,
+            descriptionChars = lead.DescriptionText.Length,
+            description = includeFull
+                ? (lead.DescriptionText.Length <= 6000 ? lead.DescriptionText : lead.DescriptionText[..6000])
+                : null
+        }).ToArray()
+    }, jsonOptions));
+    return 0;
+}
 
 sealed class CliError(string code, string message, string status = "FAILED") : Exception(message)
 {
@@ -186,6 +383,7 @@ sealed class Runner(string root, JsonSerializerOptions json, string[] args)
             status = "SUCCESS",
             aiInstructions = "../AI-CLI-操作指南.md",
             wpfControl = new[] { "capabilities", "app status", "execute --stdin", "execute --input-file request.json" },
+            discovery = new[] { "jobs discover --source greenhouse --board gitlab --limit 10", "jobs discover --source lever --board leverdemo --full" },
             legacyStandaloneBrowser = new[] { "browser open --url https://example.com", "browser session", "browser snapshot", "resume set --file PATH --resume-id default", "resume get --resume-id default", "jobs analyze --job-id ID --file analysis.json" }
         };
         if (command == "resume set")

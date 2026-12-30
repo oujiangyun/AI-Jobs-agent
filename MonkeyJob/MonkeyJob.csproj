@@ -25,6 +25,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <ProjectReference Include="..\Job\JobsManage.csproj" />
   </ItemGroup>
 

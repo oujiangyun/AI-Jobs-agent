@@ -10,5 +10,6 @@
   <ItemGroup>
     <Compile Include="..\Job\Utils\PlaywrightDriverEnvironment.cs" Link="PlaywrightDriverEnvironment.cs" />
     <Compile Include="..\Job\Control\PipeProtocol.cs" Link="PipeProtocol.cs" />
+    <Compile Include="..\Job\Discovery\*.cs" Link="Discovery\%(Filename)%(Extension)" />
   </ItemGroup>
 </Project>

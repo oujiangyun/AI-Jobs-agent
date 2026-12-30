@@ -57,7 +57,7 @@ namespace MonkeyJob
                 foreach (var filePath in filePaths.Take(1))
                 {
                     var fileInfo = new FileInfo(filePath);
-
+                    
                     // 验证文件大小（限制为10MB）
                     if (fileInfo.Length > 10 * 1024 * 1024)
                     {
@@ -67,7 +67,7 @@ namespace MonkeyJob
 
                     // 读取文件内容
                     string content = await ExtractDocumentContent(filePath);
-
+                    
                     if (!string.IsNullOrEmpty(content))
                     {
                         // 创建上传文档对象
@@ -184,7 +184,7 @@ namespace MonkeyJob
             {
                 statusBorder.Visibility = Visibility.Visible;
                 statusText.Text = message;
-
+                
                 if (progressBar != null)
                 {
                     progressBar.Visibility = showProgress ? Visibility.Visible : Visibility.Collapsed;

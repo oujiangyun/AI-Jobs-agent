@@ -1,3 +1,5 @@
+using System.Text.Json;
+using System.Text.RegularExpressions;
 using JobsManage.AI;
 using JobsManage.Enums;
 using JobsManage.Interfaces;
@@ -19,7 +21,224 @@ public class Job51Service : BaseJobPlatformService
 {
     // 独立运行和 WPF CLI 使用同一平台浏览器能力。
     public static IJobPlatformBrowserOperations Browser { get; } =
-        new PlatformBrowserOperations(() => new("51job.com", "https://login.51job.com/login.php?lang=c&url=https%3A%2F%2Fwww.51job.com%2F", "https://www.51job.com/", "Data/job51_cookie.json", "a:has-text('在线简历')", "前程无忧"));
+        new SummaryBrowserOperations(() => new("51job.com", "https://login.51job.com/login.php?lang=c&url=https%3A%2F%2Fwww.51job.com%2F", "https://www.51job.com/", "Data/job51_cookie.json", SearchSelectors.LoadLoginIndicator(_Platform), "前程无忧"));
+
+    private sealed class SummaryBrowserOperations(Func<PlatformBrowserSite> getSite) :
+        PlatformBrowserOperations(getSite), IJobPlatformSummaryOperations, IJobPlatformApplicationOperations
+    {
+        // 同一搜索页面保留卡片的原始元数据，供审核和提交两次核对。
+        private readonly Dictionary<string, string> _cardMetadata = new(StringComparer.Ordinal);
+        private IPage? _searchPage;
+        private string? _searchUrl;
+
+        private async Task<ILocator?> LocateApplyButtonAsync(string jobUrl, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!PlaywrightUtil.IsReady || _searchPage is not { IsClosed: false } page
+                || !ReferenceEquals(page, PlaywrightUtil.GetPageObject()) || page.Url != _searchUrl
+                || !_cardMetadata.TryGetValue(jobUrl, out var metadata) || await IsVerificationPageAsync(page))
+                return null;
+
+            var config = SearchSelectors.Load(_Platform);
+            var metadataConfig = config.GetProperty("cardMetadata");
+            var value = await page.EvaluateAsync<string>("value => CSS.escape(value)", metadata);
+            var exactMetadata = page.Locator($"{metadataConfig.GetProperty("selector").GetString()}[{metadataConfig.GetProperty("attribute").GetString()}={value}]");
+            var card = page.Locator(config.GetProperty("resultItem").GetString()!).Filter(new() { Has = exactMetadata });
+            if (await card.CountAsync() != 1)
+                return null;
+
+            var button = card.Locator(config.GetProperty("applyButton").GetString()!);
+            return await button.CountAsync() == 1 && await button.IsVisibleAsync() && await button.IsEnabledAsync()
+                && (await button.InnerTextAsync(new() { Timeout = 2000 })).Trim() == "投递" ? button : null;
+        }
+
+        public async Task<PlatformApplicationTarget?> PrepareApplicationAsync(string jobUrl, string cardText,
+            CancellationToken cancellationToken = default)
+        {
+            if (await LocateApplyButtonAsync(jobUrl, cancellationToken) is null || _searchPage is not { } page)
+                return null;
+
+            return new(new Uri(page.Url).GetLeftPart(UriPartial.Path), await page.TitleAsync(), "投递", "job51_search_card");
+        }
+
+        public async Task<PlatformApplicationVerification> VerifyApplicationAsync(string jobUrl,
+            PlatformApplicationTarget prepared, CancellationToken cancellationToken = default)
+        {
+            if (prepared.Surface != "job51_search_card" || prepared.ButtonText != "投递"
+                || await LocateApplyButtonAsync(jobUrl, cancellationToken) is not { } button
+                || _searchPage is not { } page || await page.TitleAsync() != prepared.PageTitle)
+                return new("FORM_CHANGED");
+
+            var search = SearchSelectors.Load(_Platform);
+            var picker = search.GetProperty("attachmentPicker");
+            var attachmentList = page.Locator(picker.GetProperty("list").GetString()!).Filter(new() { Visible = true });
+            // 已经打开的弹窗无法关联到本次操作，请先人工处理。
+            if (await attachmentList.CountAsync() > 0)
+                return new("FORM_CHANGED");
+
+            var receipt = page.Locator(search.GetProperty("applyReceipt").GetString()!).Filter(new() { Visible = true });
+            if (await receipt.CountAsync() > 0)
+                return new("RECEIPT_ALREADY_VISIBLE");
+
+            return new(null, new ListApplicationAction(page, button, receipt, attachmentList, picker, prepared.PreferredAttachmentName, prepared.AuthorizeAttachmentSend));
+        }
+
+        private sealed class ListApplicationAction(IPage page, ILocator button, ILocator receipt,
+            ILocator attachmentList, JsonElement picker, string? preferredName, Func<bool>? authorizeSend) : IVerifiedPlatformApplication
+        {
+            private async Task<ILocator?> SelectAttachmentAsync(string name)
+            {
+                var matchingName = page.Locator(picker.GetProperty("name").GetString()!)
+                    .And(page.GetByText(name, new() { Exact = true }));
+                var rows = attachmentList.Locator(picker.GetProperty("item").GetString()!);
+                var row = rows.Filter(new() { Has = matchingName });
+                var selectedSelector = picker.GetProperty("selectedRadio").GetString()!;
+                var selectedRadios = rows.Locator(selectedSelector);
+                var radio = row.Locator(picker.GetProperty("radio").GetString()!);
+
+                // 必须能唯一确认目标附件；已经选中其他附件时停止。
+                if (await row.CountAsync() != 1 || await radio.CountAsync() != 1 || !await radio.IsVisibleAsync())
+                    return null;
+                var selected = row.Locator(selectedSelector);
+                if (await selectedRadios.CountAsync() == 0)
+                {
+                    await radio.ClickAsync(new() { Timeout = 2000 });
+                    await selected.WaitForAsync(new() { Timeout = 2000 });
+                }
+                return await selected.CountAsync() == 1 && await selectedRadios.CountAsync() == 1 ? selected : null;
+            }
+
+            private async Task<bool> TrySendAttachmentAsync(ILocator selected, Func<bool> authorize)
+            {
+                var container = attachmentList.Locator(picker.GetProperty("sendContainer").GetString()!);
+                var send = container.Locator(picker.GetProperty("sendButton").GetString()!)
+                    .Filter(new() { Visible = true });
+                // 按钮必须与附件同属一个弹窗，且发送前仍是同一个选中的附件。
+                if (await send.CountAsync() != 1 || !await send.IsEnabledAsync()
+                    || await selected.CountAsync() != 1
+                    || await attachmentList.Locator(picker.GetProperty("selectedRadio").GetString()!).CountAsync() != 1
+                    || await receipt.CountAsync() != 0 || !authorize())
+                    return false;
+
+                try { await send.ClickAsync(new() { Timeout = 3000 }); }
+                catch (TimeoutException) { /* 发送可能已生效，继续读取回执。 */ }
+                catch (PlaywrightException) { /* 发送可能已生效，继续读取回执。 */ }
+                return true;
+            }
+
+            public async Task<string?> SubmitOnceAsync()
+            {
+                var previousPages = page.Context.Pages.ToHashSet();
+                // 仅点击一次。超时也可能已经送出，只继续核对本次操作产生的回执。
+                try { await button.ClickAsync(new() { Timeout = 4000 }); }
+                catch (PlaywrightException) { }
+                catch (TimeoutException) { }
+
+                // 给用户留出在 51job 弹窗中选择附件并发送的时间。
+                var deadline = DateTime.UtcNow.AddSeconds(authorizeSend is null ? 120 : 15);
+                var sendAttempted = authorizeSend is null;
+                var selectionPending = !string.IsNullOrEmpty(preferredName);
+                while (!page.IsClosed && DateTime.UtcNow < deadline)
+                {
+                    if (selectionPending && await attachmentList.CountAsync() == 1)
+                    {
+                        selectionPending = false;
+                        ILocator? selected = null;
+                        try { selected = await SelectAttachmentAsync(preferredName!); }
+                        catch (TimeoutException) { /* 无法确认附件时保留弹窗供核对。 */ }
+                        catch (PlaywrightException) { /* 无法确认附件时保留弹窗供核对。 */ }
+                        if (authorizeSend != null)
+                        {
+                            if (selected is null || !await TrySendAttachmentAsync(selected, authorizeSend))
+                                return null;
+                            sendAttempted = true;
+                            deadline = DateTime.UtcNow.AddSeconds(15);
+                        }
+                    }
+
+                    if (!sendAttempted)
+                    {
+                        await Task.Delay(250);
+                        continue;
+                    }
+
+                    // 仅接收本次点击后出现的可见成功弹窗。
+                    if (!page.IsClosed && await receipt.CountAsync() == 1)
+                    {
+                        try
+                        {
+                            var text = (await receipt.InnerTextAsync(new() { Timeout = 1000 })).Trim();
+                            if (text.Contains("投递成功", StringComparison.Ordinal))
+                                return text;
+                        }
+                        catch (TimeoutException) { /* 弹窗可能已消失，继续核对成功页。 */ }
+                        catch (PlaywrightException) { /* 页面可能已导航，继续核对成功页。 */ }
+                    }
+
+                    if (page.Context.Pages.Any(candidate => !candidate.IsClosed
+                        && (candidate == page || !previousPages.Contains(candidate))
+                        && IsApplySuccessPage(candidate.Url)))
+                        return "51job 投递成功（平台成功页）";
+
+                    await Task.Delay(250);
+                }
+                return null;
+            }
+        }
+
+        public async Task<PlatformJobSummaries> SearchSummariesAsync(string keyword, string city, int limit,
+            CancellationToken cancellationToken)
+        {
+            var cityCode = Job51Enums.GetCityCodeByName(city);
+            if (string.IsNullOrEmpty(cityCode))
+                return new([], "UNSUPPORTED_CITY");
+
+            await PlaywrightUtil.InitAsync().WaitAsync(cancellationToken);
+            var page = PlaywrightUtil.GetPageObject();
+            var config = SearchSelectors.Load(_Platform);
+            var url = $"https://we.51job.com/pc/search?jobArea={Uri.EscapeDataString(cityCode)}&keyword={Uri.EscapeDataString(keyword)}";
+            _cardMetadata.Clear();
+            _searchPage = null;
+            _searchUrl = null;
+            await page.GotoAsync(url, new() { WaitUntil = WaitUntilState.DOMContentLoaded, Timeout = 15000 })
+                .WaitAsync(cancellationToken);
+
+            var cards = page.Locator(config.GetProperty("resultItem").GetString()!);
+            try
+            {
+                await cards.First.WaitForAsync(new() { Timeout = 8000 }).WaitAsync(cancellationToken);
+            }
+            catch (TimeoutException)
+            {
+                // 列表未出现时明确返回原因，避免把验证页当成零结果。
+                var code = await IsVerificationPageAsync(page) ? "VERIFICATION_REQUIRED" : "SEARCH_LIST_UNAVAILABLE";
+                return new([], code);
+            }
+
+            var results = new List<PlatformJobSummary>();
+            var count = Math.Min(await cards.CountAsync(), limit);
+            for (var index = 0; index < count; index++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var (job, candidateUrl, id) = await ReadSearchCardAsync(cards.Nth(index), config).WaitAsync(cancellationToken);
+                if (candidateUrl.Length > 0)
+                {
+                    var metadata = config.GetProperty("cardMetadata");
+                    var raw = await cards.Nth(index).Locator(metadata.GetProperty("selector").GetString()!).First
+                        .GetAttributeAsync(metadata.GetProperty("attribute").GetString()!, new() { Timeout = 2000 });
+                    // 列表重新渲染时不把另一张卡片登记到该岗位。
+                    if (raw != null && TryReadJobId(raw, metadata) == id)
+                        _cardMetadata.TryAdd(candidateUrl, raw);
+                }
+                if (job.JobName.Length > 0)
+                    results.Add(new(id, job.JobName, job.CompanyName, job.Salary, job.JobArea, job.CompanyTag,
+                        candidateUrl.Length > 0 ? candidateUrl : null));
+            }
+            _searchPage = page;
+            _searchUrl = page.Url;
+            return new(results);
+        }
+    }
 
     public override IJobPlatformBrowserOperations BrowserOperations => Browser;
 
@@ -29,42 +248,129 @@ public class Job51Service : BaseJobPlatformService
     private int _currentPage = 1;
     private readonly Action<string>? _uiLogAction;
     private const string _Platform = "job51";
-    // 页面元素选择器
-    private static class Locators
+    // 每次开始一项操作时读取配置，更新输出目录中的 JSON 后即可生效。
+    private static string Selector(string section, string key) =>
+        SearchSelectors.LoadSection(_Platform, section).GetProperty(key).GetString()!;
+
+    private sealed class VerificationRequiredException() :
+        Exception("前程无忧需要人工完成访问验证。请点击「显示浏览器」，完成滑动验证后再试。");
+
+    private IPage? _verificationPage;
+    private (IPage Page, string Title, string Company, string CandidateUrl)? _pendingDetail;
+
+    private static async Task<bool> IsVerificationPageAsync(IPage page)
     {
-        // 登录相关
-        public const string LoginStatus = ".user-info";
-        public const string UserName = ".name-span";
-        public const string PassIcon = "i[contains(@class, 'passIcon')]";
-        public const string OnlineResume = "a:has-text('在线简历')";
+        var config = SearchSelectors.LoadSection(_Platform, "verification");
+        return (await page.TitleAsync()).Contains(config.GetProperty("pageTitle").GetString()!, StringComparison.Ordinal)
+            || await page.Locator(config.GetProperty("indicator").GetString()!).First.IsVisibleAsync();
+    }
 
-        // 搜索页面相关
-        public const string JobCard = "div.ss";
+    private async Task CheckVerificationAsync(IPage page)
+    {
+        if (await IsVerificationPageAsync(page))
+        {
+            // 保留验证标签页，下次操作先检查这一页，避免刷新滑块。
+            _verificationPage = page;
+            await page.BringToFrontAsync();
+            LogWarningToUI("前程无忧需要人工完成访问验证。请点击「显示浏览器」，完成滑动验证后再试。");
+            throw new VerificationRequiredException();
+        }
 
-        public const string Checkbox = "div.ick";
-        public const string SubmitButton = "button.p_but:has-text('立即投递')";
-        public const string PageInput = "#jump_page";
-        public const string JumpPageButton = "#app > div > div.post > div > div > div.j_result > div > div:nth-child(2) > div > div.bottom-page > div > div > span.jumpPage";
+        if (ReferenceEquals(_verificationPage, page))
+            _verificationPage = null;
+    }
 
+    private async Task CheckPendingVerificationAsync()
+    {
+        if (_verificationPage is { IsClosed: false } page)
+            await CheckVerificationAsync(page);
+        else
+            _verificationPage = null;
+    }
 
-        public const string ApplyButton = "a.but_sq";
+    private static bool IsApplySuccessPage(string url) => Uri.TryCreate(url, UriKind.Absolute, out var uri)
+        && uri.Scheme == Uri.UriSchemeHttps && PlatformBrowserOperations.IsHost("51job.com", uri.Host)
+        && uri.AbsolutePath.Contains("applysuccess", StringComparison.OrdinalIgnoreCase);
 
-        // 投递结果相关
-        public const string SuccessContent = "div.successContent";
-        public const string CloseIcon = "[class*='van-icon van-icon-cross van-popup__close-icon van-popup__close-icon--top-right']";
-        public const string SeparateApplyDialog = "div.el-dialog__body span";
-        public const string SeparateApplyCloseButton = "#app > div > div.post > div > div > div.j_result > div > div:nth-child(2) > div > div:nth-child(2) > div:nth-child(2) > div > div.el-dialog__header > button > i";
+    private static string? TryReadJobId(string raw, JsonElement metadata)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(raw);
+            var field = metadata.GetProperty("fields").GetProperty("externalJobId").GetString()!;
+            return document.RootElement.ValueKind == JsonValueKind.Object &&
+                document.RootElement.TryGetProperty(field, out var value) ? value.ToString() : null;
+        }
+        catch (JsonException) { return null; }
+    }
 
-        // 验证相关
-        public const string VerifyTitle = "p.waf-nc-title";
+    // sensorsdata 位于卡片内部，不同卡片的标题和公司必须从同一个节点读取。
+    private static async Task<(Job Job, string CandidateUrl, string ExternalJobId)> ReadSearchCardAsync(ILocator card, JsonElement config)
+    {
+        var metadataConfig = config.GetProperty("cardMetadata");
+        var metadataNode = card.Locator(metadataConfig.GetProperty("selector").GetString()!).First;
+        JsonElement metadata = default;
+        if (await metadataNode.CountAsync() > 0)
+        {
+            var value = await metadataNode.GetAttributeAsync(metadataConfig.GetProperty("attribute").GetString()!);
+            try
+            {
+                using var document = JsonDocument.Parse(value ?? "{}");
+                metadata = document.RootElement.Clone();
+            }
+            catch (JsonException)
+            {
+                // 埋点数据缺失或格式变化时，保留卡片上仍可读的字段。
+            }
+        }
 
+        string ReadMetadata(string key)
+        {
+            var field = metadataConfig.GetProperty("fields").GetProperty(key).GetString()!;
+            return metadata.ValueKind == JsonValueKind.Object && metadata.TryGetProperty(field, out var item)
+                ? item.ToString().Trim()
+                : "";
+        }
 
-       
+        async Task<string> ReadFieldAsync(string key)
+        {
+            var selectors = config.GetProperty("fields").GetProperty(key).EnumerateArray();
+            foreach (var selector in selectors)
+            {
+                var element = card.Locator(selector.GetString()!).First;
+                if (await element.CountAsync() > 0 && (await element.InnerTextAsync()).Trim() is { Length: > 0 } text)
+                    return text;
+            }
+            return "";
+        }
 
+        var job = new Job
+        {
+            JobName = await ReadFieldAsync("title"),
+            CompanyName = await ReadFieldAsync("company"),
+            Salary = await ReadFieldAsync("salary"),
+            JobArea = await ReadFieldAsync("location"),
+            Recruiter = "前程无忧"
+        };
+        job.JobName = job.JobName.Length > 0 ? job.JobName : ReadMetadata("title");
+        job.Salary = job.Salary.Length > 0 ? job.Salary : ReadMetadata("salary");
+        job.JobArea = job.JobArea.Length > 0 ? job.JobArea : ReadMetadata("location");
+        var tags = config.GetProperty("fields").GetProperty("tags")[0].GetString()!;
+        job.CompanyTag = string.Join(" / ", (await card.Locator(tags).AllInnerTextsAsync())
+            .Append(ReadMetadata("experience")).Append(ReadMetadata("education"))
+            .Select(tag => tag.Trim()).Where(tag => tag.Length > 0).Distinct());
 
-
-
-
+        var area = Regex.Replace(job.JobArea, @"[\s·・.／/\-]+", "");
+        var jobId = ReadMetadata("externalJobId");
+        var templates = SearchSelectors.LoadSection(_Platform, "detail").GetProperty("urlTemplates");
+        // 只为配置中有已知路径的地区生成候选链接，详情核验之前不写入 Href。
+        var candidate = templates.EnumerateObject().FirstOrDefault(template =>
+            template.Name.Replace("·", "") == area || template.Name.Replace("·", "") == area + "区");
+        var candidateUrl = candidate.Value.ValueKind == JsonValueKind.String
+            && Regex.IsMatch(jobId, @"\A[0-9]+\z")
+            ? candidate.Value.GetString()!.Replace("{jobId}", jobId, StringComparison.Ordinal)
+            : "";
+        return (job, candidateUrl, jobId);
     }
 
     public Job51Service(
@@ -100,10 +406,10 @@ public class Job51Service : BaseJobPlatformService
             await ReinitializeBrowserAsync();
             page = PlaywrightUtil.GetPageObject();
         }
-            var loginElement = page.Locator(Locators.LoginStatus);
+            var loginElement = page.Locator(Selector("login", "statusContainer"));
             if (await loginElement.CountAsync() > 0)
             {
-                var text = await loginElement.First.InnerTextAsync();
+                var text = await loginElement.First.InnerTextAsync(new LocatorInnerTextOptions { Timeout = 5000 });
                 return text != null && text.Contains("登录");
             }
         }
@@ -127,7 +433,7 @@ public class Job51Service : BaseJobPlatformService
             page = PlaywrightUtil.GetPageObject();
         }
             await page.GotoAsync(LoginUrl).WaitAsync(cancellationToken);
-            await page.WaitForSelectorAsync(Locators.OnlineResume).WaitAsync(cancellationToken);
+            await page.WaitForSelectorAsync(SearchSelectors.LoadLoginIndicator(_Platform)).WaitAsync(cancellationToken);
             await PlaywrightUtil.SaveCookies(GetCookieFilePath());
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -162,6 +468,7 @@ public class Job51Service : BaseJobPlatformService
     }
 
     protected override async Task<List<Job>> DoWork(SearchCriteria criteria, CancellationToken cancellationToken) {
+        await CheckPendingVerificationAsync();
         List<Job> resultJobs = new List<Job>();
         for (int pageNum = 1; pageNum <= _maxPage; pageNum++)
         {
@@ -226,7 +533,7 @@ public class Job51Service : BaseJobPlatformService
                 await page.GotoAsync(searchUrl, new PageGotoOptions 
                 { 
                     Timeout = 30000, // 30秒超时
-                    WaitUntil = WaitUntilState.NetworkIdle
+                    WaitUntil = WaitUntilState.DOMContentLoaded
                 });
             }
             catch (Exception ex) when (ex.Message.Contains("Target closed") || ex.Message.Contains("TargetClosedException"))
@@ -237,20 +544,22 @@ public class Job51Service : BaseJobPlatformService
                 await page.GotoAsync(searchUrl, new PageGotoOptions 
                 { 
                     Timeout = 30000,
-                    WaitUntil = WaitUntilState.NetworkIdle
+                    WaitUntil = WaitUntilState.DOMContentLoaded
                 });
             }
             catch (TimeoutException ex)
             {
                 LogErrorToUI($"页面导航超时，重试一次: {ex.Message}");
-                await page.ReloadAsync();
+                await CheckVerificationAsync(page);
                 await page.GotoAsync(searchUrl, new PageGotoOptions 
                 { 
                     Timeout = 30000,
-                    WaitUntil = WaitUntilState.NetworkIdle
+                    WaitUntil = WaitUntilState.DOMContentLoaded
                 });
             }
-            await NavigateToPage(page, pageNum, cancellationToken);
+            await CheckVerificationAsync(page);
+            if (pageNum > 1)
+                await NavigateToPage(page, pageNum, cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
             await page.WaitForLoadStateAsync(LoadState.DOMContentLoaded).WaitAsync(cancellationToken);//页面加载完成
 
@@ -258,7 +567,7 @@ public class Job51Service : BaseJobPlatformService
             if (pageNum == 1)
             {
                 //在第一次搜索时选择最新排序
-                var latestSort = page.Locator("[event-type='16']");
+                var latestSort = page.Locator(Selector("search", "latestSort"));
                 await latestSort.ClickAsync();
             }
           
@@ -294,7 +603,7 @@ public class Job51Service : BaseJobPlatformService
             LogErrorToUI($"页面导航超时: {ex.Message}");
             return null;
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not VerificationRequiredException)
         {
             LogErrorToUI($"前程无忧搜索职位列表失败: {ex.Message}");
             return null;
@@ -325,21 +634,70 @@ public class Job51Service : BaseJobPlatformService
                 if (cancellationToken.IsCancellationRequested) break;
 
 
-                // 点击职位卡片（会在新标签页打开详情页）
-                await jobListLocator.Nth(i).Locator(".jname").ClickAsync();
-                await Task.Delay(TimeSpan.FromSeconds(2), cancellationToken); // 等待新标签页打开
-                                         // 获取所有标签页并切换到新打开的详情页
-                var context = page.Context;
-                var pages = context.Pages;
-                var detailPage = pages.Last();
+                var searchConfig = SearchSelectors.Load(_Platform);
+                var card = jobListLocator.Nth(i);
+                var (summary, candidateUrl, _) = await ReadSearchCardAsync(card, searchConfig);
+                if (string.IsNullOrWhiteSpace(summary.JobName))
+                    continue;
 
-                // 等待详情页加载完成
-                await detailPage.WaitForLoadStateAsync(LoadState.DOMContentLoaded).WaitAsync(cancellationToken);
+                // 已知地区使用岗位 ID 拼接详情地址，其余地区由网站自身的点击打开详情。
+                IPage detailPage;
+                var hasCandidate = Uri.TryCreate(candidateUrl, UriKind.Absolute, out var candidate)
+                    && candidate.Scheme == Uri.UriSchemeHttps && candidate.Host == "jobs.51job.com";
+                if (_pendingDetail is { } pending && !pending.Page.IsClosed
+                    && pending.Title == summary.JobName && pending.Company == summary.CompanyName
+                    && pending.CandidateUrl == candidateUrl)
+                {
+                    // 手动验证后重新运行时，使用已打开的详情页，避免再次请求相同地址。
+                    detailPage = pending.Page;
+                    _pendingDetail = null;
+                }
+                else if (hasCandidate)
+                {
+                    detailPage = await page.Context.NewPageAsync();
+                    await detailPage.GotoAsync(candidate!.AbsoluteUri,
+                        new PageGotoOptions { WaitUntil = WaitUntilState.DOMContentLoaded }).WaitAsync(cancellationToken);
+                }
+                else
+                {
+                    var titleSelector = searchConfig.GetProperty("fields").GetProperty("title")[0].GetString()!;
+                    detailPage = await page.RunAndWaitForPopupAsync(
+                        () => card.Locator(titleSelector).First.ClickAsync()).WaitAsync(cancellationToken);
+                }
 
                 try
                 {
+                    await detailPage.WaitForLoadStateAsync(LoadState.DOMContentLoaded).WaitAsync(cancellationToken);
+                    Job? job;
+                    try
+                    {
+                        await CheckVerificationAsync(detailPage);
+                        job = await GetJobDetailInfo(detailPage);
+                        // 详情读不到时复查，区分延迟出现的验证页与普通解析失败。
+                        if (job is null || string.IsNullOrWhiteSpace(job.JobInfo))
+                        {
+                            await CheckVerificationAsync(detailPage);
+                            job = null;
+                        }
+                    }
+                    catch (VerificationRequiredException)
+                    {
+                        _pendingDetail = (detailPage, summary.JobName, summary.CompanyName, candidateUrl);
+                        throw;
+                    }
 
-                    var job = await GetJobDetailInfo(detailPage);
+                    // 核对实际详情标题和候选路径，避免把跳转后的其他职位当作原职位。
+                    if (job is not null &&
+                        (!string.Equals(job.JobName.Trim(), summary.JobName, StringComparison.Ordinal)
+                         || !Uri.TryCreate(detailPage.Url, UriKind.Absolute, out var actual)
+                         || actual.Scheme != Uri.UriSchemeHttps || actual.Host != "jobs.51job.com"
+                         || (hasCandidate && actual.AbsolutePath != candidate!.AbsolutePath)))
+                    {
+                        job = null;
+                    }
+
+                    if (job is not null)
+                        job.Href = detailPage.Url;
 
                     if (job == null)
                     {
@@ -417,7 +775,7 @@ public class Job51Service : BaseJobPlatformService
                 {
                     throw;
                 }
-                catch (Exception ex) when (ex is not (JobMatchStoppedException or SubmissionUncertainException))
+                catch (Exception ex) when (ex is not (JobMatchStoppedException or SubmissionUncertainException or VerificationRequiredException))
                 {
                     _logger.LogWarning(ex, "前程无忧解析第 {Index} 个职位卡片失败", i + 1);
                 }
@@ -427,11 +785,7 @@ public class Job51Service : BaseJobPlatformService
         {
             throw;
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception ex) when (ex is not (JobMatchStoppedException or SubmissionUncertainException))
+        catch (Exception ex) when (ex is not (JobMatchStoppedException or SubmissionUncertainException or VerificationRequiredException))
         {
             _logger.LogError(ex, "前程无忧解析和投递过程中发生错误");
         }
@@ -446,23 +800,24 @@ public class Job51Service : BaseJobPlatformService
     {
         try
         {
+            var fields = SearchSelectors.LoadSection(_Platform, "detail").GetProperty("fields");
             var job = new Job();
 
             // 职位名称
-            job.JobName = await detailPage.Locator("h1").InnerTextAsync();
+            job.JobName = await detailPage.Locator(fields.GetProperty("title").GetString()!).First.InnerTextAsync(new LocatorInnerTextOptions { Timeout = 5000 });
 
 
             // 公司名称
-            job.CompanyName = await detailPage.Locator("a.com_name p").InnerTextAsync();
+            job.CompanyName = await detailPage.Locator(fields.GetProperty("company").GetString()!).First.InnerTextAsync(new LocatorInnerTextOptions { Timeout = 5000 });
 
             //薪资
-            job.Salary = await detailPage.Locator("div.cn>strong").InnerTextAsync();
+            job.Salary = await detailPage.Locator(fields.GetProperty("salary").GetString()!).First.InnerTextAsync(new LocatorInnerTextOptions { Timeout = 5000 });
 
             //岗位信息
-            job.JobInfo = await detailPage.Locator("div.bmsg.job_msg.inbox").InnerTextAsync();
+            job.JobInfo = await detailPage.Locator(fields.GetProperty("description").GetString()!).First.InnerTextAsync(new LocatorInnerTextOptions { Timeout = 5000 });
 
 
-            job.Recruiter = await detailPage.Locator("span.at").First.InnerTextAsync();
+
 
 
             // 设置其他信息
@@ -490,6 +845,7 @@ public class Job51Service : BaseJobPlatformService
     public override async Task<List<Job>> SearchJobsAsync(SearchCriteria criteria)
     {
         var jobs = new List<Job>();
+        await CheckPendingVerificationAsync();
 
         try
         {
@@ -503,14 +859,14 @@ public class Job51Service : BaseJobPlatformService
 
             foreach (var keyword in criteria.Keywords)
             {
-                var searchUrl = GetSearchUrl() + "&keyword=" + keyword;
+                var searchUrl = GetSearchUrl() + "&keyword=" + Uri.EscapeDataString(keyword);
                 // 添加页面状态检查和重试机制
             try
             {
                 await page.GotoAsync(searchUrl, new PageGotoOptions 
                 { 
                     Timeout = 30000, // 30秒超时
-                    WaitUntil = WaitUntilState.NetworkIdle
+                    WaitUntil = WaitUntilState.DOMContentLoaded
                 });
             }
             catch (Exception ex) when (ex.Message.Contains("Target closed") || ex.Message.Contains("TargetClosedException"))
@@ -521,56 +877,33 @@ public class Job51Service : BaseJobPlatformService
                 await page.GotoAsync(searchUrl, new PageGotoOptions 
                 { 
                     Timeout = 30000,
-                    WaitUntil = WaitUntilState.NetworkIdle
+                    WaitUntil = WaitUntilState.DOMContentLoaded
                 });
             }
             catch (TimeoutException ex)
             {
                 LogErrorToUI($"页面导航超时，重试一次: {ex.Message}");
-                await page.ReloadAsync();
+                await CheckVerificationAsync(page);
                 await page.GotoAsync(searchUrl, new PageGotoOptions 
                 { 
                     Timeout = 30000,
-                    WaitUntil = WaitUntilState.NetworkIdle
+                    WaitUntil = WaitUntilState.DOMContentLoaded
                 });
             }
+                await CheckVerificationAsync(page);
                 var selectors = SearchSelectors.Load(_Platform);
-                var fields = selectors.GetProperty("fields");
-                await page.WaitForSelectorAsync(selectors.GetProperty("resultItem").GetString()!, new PageWaitForSelectorOptions { Timeout = 10000 });
-
-                var titles = page.Locator(fields.GetProperty("title")[0].GetString()!);
-                var companies = page.Locator(fields.GetProperty("company")[0].GetString()!);
-
-                var titleCount = await titles.CountAsync();
-                var companyCount = await companies.CountAsync();
-
-                int maxCount = Math.Min(Math.Min(titleCount, companyCount), 10); // 限制搜索结果数量
-
-                for (int i = 0; i < maxCount; i++)
+                var cards = page.Locator(selectors.GetProperty("resultItem").GetString()!);
+                await cards.First.WaitForAsync(new LocatorWaitForOptions { Timeout = 10000 });
+                var count = Math.Min(await cards.CountAsync(), 10);
+                for (var index = 0; index < count; index++)
                 {
-                    try
-                    {
-                        var title = await titles.Nth(i).InnerTextAsync();
-                        var company = await companies.Nth(i).InnerTextAsync();
-
-                        var jobInfo = new Job
-                        {
-                            JobName = title,
-                            CompanyName = company,
-                            Recruiter = "前程无忧",
-                            JobArea = _job51Config.JobArea
-                        };
-
-                        jobs.Add(jobInfo);
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.LogWarning(ex, "获取第{Index}个职位信息时发生异常", i);
-                    }
+                    var (job, _, _) = await ReadSearchCardAsync(cards.Nth(index), selectors);
+                    if (!string.IsNullOrWhiteSpace(job.JobName))
+                        jobs.Add(job);
                 }
             }
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not VerificationRequiredException)
         {
             _logger.LogError(ex, "搜索职位时发生异常");
         }
@@ -630,7 +963,7 @@ public class Job51Service : BaseJobPlatformService
             }
 
 
-            var button = detailPage.Locator(Locators.ApplyButton).Locator("visible=true");
+            var button = detailPage.Locator(Selector("detail", "applyButton")).Locator("visible=true");
             if (await button.CountAsync() != 1 || !await button.IsEnabledAsync())
                 return ApplyResult.CreateFailure("未找到唯一可用的投递按钮");
 
@@ -647,9 +980,7 @@ public class Job51Service : BaseJobPlatformService
                 // 只检查本次提交页与新开的标签页，避免误用之前的成功页。
                 var confirmed = detailPage.Context.Pages.FirstOrDefault(page => !page.IsClosed &&
                     (page == detailPage || !previousPages.Contains(page)) &&
-                    Uri.TryCreate(page.Url, UriKind.Absolute, out var uri) &&
-                    PlatformBrowserOperations.IsHost("51job.com", uri.Host) &&
-                    uri.AbsolutePath.Contains("applysuccess", StringComparison.OrdinalIgnoreCase));
+                    IsApplySuccessPage(page.Url));
                 if (confirmed != null)
                 {
                     if (confirmed != detailPage)
@@ -721,15 +1052,17 @@ public class Job51Service : BaseJobPlatformService
     {
         while (true)
         {
+            cancellationToken.ThrowIfCancellationRequested();
+            await CheckVerificationAsync(page);
             try
             {
-                var pageInput = page.Locator(Locators.PageInput);
+                var pageInput = page.Locator(SearchSelectors.Load(_Platform).GetProperty("pagination").GetProperty("input").GetString()!);
                 await pageInput.ClickAsync();
                 await SafeDelayAsync(5, cancellationToken);
                 await pageInput.ClearAsync();
                 await pageInput.FillAsync(pageNum.ToString());
 
-                var jumpButton = page.Locator(Locators.JumpPageButton);
+                var jumpButton = page.Locator(SearchSelectors.Load(_Platform).GetProperty("pagination").GetProperty("jumpButton").GetString()!);
                 await jumpButton.ClickAsync();
 
                 // 滚动到顶部
@@ -737,49 +1070,17 @@ public class Job51Service : BaseJobPlatformService
                 _logger.LogInformation("第 {PageNum} 页", pageNum);
                 break;
             }
-            catch (Exception e)
+            catch (Exception e) when (e is not OperationCanceledException)
             {
                 _logger.LogError(e, "页面跳转异常...");
                 await SafeDelayAsync(1, cancellationToken);
-                await FindAnomaly(page);
+                await CheckVerificationAsync(page);
                 await page.ReloadAsync();
             }
         }
     }
 
   
-
-    private async Task FindAnomaly(IPage page)
-    {
-        try
-        {
-            var verifyTitle = page.Locator(Locators.VerifyTitle);
-            if (await verifyTitle.CountAsync() > 0)
-            {
-                var text = await verifyTitle.First.InnerTextAsync();
-                if (text != null && text.Contains("验证"))
-                {
-                    _logger.LogError("出现访问验证了！程序退出...");
-                    await PrintResult();
-                    PlaywrightUtil.Close();
-                }
-            }
-        }
-        catch (Exception)
-        {
-            _logger.LogInformation("未出现访问验证，继续运行...");
-        }
-    }
-
- 
-
-    private async Task PrintResult()
-    {
-        var message = $"前程无忧投递完成，共投递{_resultList.Count}个简历，用时{DateTime.Now - _startDate}";
-        _logger.LogInformation(message);
-        _resultList.Clear();
-        PlaywrightUtil.Close();
-    }
 
     /// <summary>
     /// 重新初始化浏览器

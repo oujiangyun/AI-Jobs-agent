@@ -5,7 +5,7 @@ using Microsoft.Playwright;
 namespace JobsManage.Platforms;
 
 /// <summary>智联搜索页、地区弹窗和独立详情页的浏览器操作。</summary>
-internal sealed class ZhilianBrowserOperations() : PlatformBrowserOperations(() =>
+internal sealed partial class ZhilianBrowserOperations() : PlatformBrowserOperations(() =>
     new("zhaopin.com", "https://passport.zhaopin.com/login", "https://www.zhaopin.com/",
         "Data/zhilian_cookie.json", SearchSelectors.LoadLoginIndicator("zhilian"), "智联招聘")),
     IJobPlatformSearchOperations, IJobPlatformLocationOperations, IJobPlatformApplicationOperations
@@ -17,8 +17,32 @@ internal sealed class ZhilianBrowserOperations() : PlatformBrowserOperations(() 
         var page = PlaywrightUtil.GetPageObject();
         if (Uri.TryCreate(page.Url, UriKind.Absolute, out var current) &&
             IsHost("zhaopin.com", current.Host) && current.AbsolutePath.Equals("/jobs/", StringComparison.OrdinalIgnoreCase))
+        {
+            await DismissMessageGuideAsync(page, cancellationToken);
             return;
+        }
         await page.GotoAsync("https://www.zhaopin.com/jobs/", new() { WaitUntil = WaitUntilState.DOMContentLoaded, Timeout = 15000 });
+        await DismissMessageGuideAsync(page, cancellationToken);
+    }
+
+    private static async Task DismissMessageGuideAsync(IPage page, CancellationToken cancellationToken)
+    {
+        if (!Uri.TryCreate(page.Url, UriKind.Absolute, out var uri) ||
+            !IsHost("zhaopin.com", uri.Host) || !uri.AbsolutePath.Equals("/jobs/", StringComparison.OrdinalIgnoreCase))
+            return;
+
+        var guide = page.GetByText("点击消息，可以直接跟招聘方聊天啦", new() { Exact = false }).First;
+        var dismiss = page.GetByText("我知道了", new() { Exact = true });
+        try
+        {
+            await guide.WaitForAsync(new() { State = WaitForSelectorState.Visible, Timeout = 1500 }).WaitAsync(cancellationToken);
+            if (await dismiss.CountAsync() == 1 && await guide.IsVisibleAsync())
+                await dismiss.ClickAsync(new() { Timeout = 1000 }).WaitAsync(cancellationToken);
+        }
+        catch (TimeoutException) when (!cancellationToken.IsCancellationRequested)
+        {
+            // Optional onboarding may be absent or disappear on its own.
+        }
     }
 
     public async Task<PlatformSearchPage> SearchAsync(string keyword, CancellationToken cancellationToken = default)
@@ -27,7 +51,7 @@ internal sealed class ZhilianBrowserOperations() : PlatformBrowserOperations(() 
         var page = PlaywrightUtil.GetPageObject();
         var selectors = SearchSelectors.Load("zhilian");
         var keywordInput = page.GetByPlaceholder("搜索职位、公司", new() { Exact = true });
-        var cardSelector = $"{selectors.GetProperty("resultContainer").GetString()} {selectors.GetProperty("resultItem").GetString()}";
+        var cardSelector = GetCardSelector(selectors);
         var fallbackSelector = selectors.GetProperty("fallbackResultItem").GetString();
         var baselineJobFingerprint = await GetZhilianJobLinkFingerprintAsync(page, cardSelector, fallbackSelector);
         var wasSameSearch = Uri.TryCreate(page.Url, UriKind.Absolute, out var initialSearchUri) &&

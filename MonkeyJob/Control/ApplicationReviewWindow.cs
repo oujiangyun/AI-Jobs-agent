@@ -28,7 +28,7 @@ internal sealed class ApplicationReviewWindow : Window
             Margin = new Thickness(0, 16, 0, 0)
         };
         var reject = new Button { Content = "暂不投递", MinWidth = 105, Padding = new Thickness(14, 8, 14, 8), Margin = new Thickness(0, 0, 10, 0) };
-        var approve = new Button { Content = "确认并允许提交", MinWidth = 140, Padding = new Thickness(14, 8, 14, 8), Background = new SolidColorBrush(Color.FromRgb(28, 110, 242)), Foreground = Brushes.White };
+        var approve = new Button { Content = "确认并允许提交", MinWidth = 140, Padding = new Thickness(14, 8, 14, 8), Background = new SolidColorBrush(Color.FromRgb(8, 125, 112)), Foreground = Brushes.White };
         reject.Click += (_, _) => Resolve(false);
         approve.Click += (_, _) => Resolve(true);
         buttons.Children.Add(reject);

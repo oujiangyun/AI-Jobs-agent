@@ -2,6 +2,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Playwright;
 using System.Diagnostics;
 using System.IO;
+using System.Numerics.Colors;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 
@@ -23,6 +24,11 @@ public class PlaywrightUtil : IDisposable
     private static readonly SemaphoreSlim _initializationGate = new(1, 1);
 
     public static bool IsReady => _initialized && _browser?.IsConnected == true && _page != null && !_page.IsClosed;
+
+    public static bool IsLoginPageClosed(string host) =>
+        _initialized && _page is { IsClosed: true } page && Uri.TryCreate(page.Url, UriKind.Absolute, out var uri) &&
+        (uri.Host.Equals(host, StringComparison.OrdinalIgnoreCase) ||
+         uri.Host.EndsWith("." + host, StringComparison.OrdinalIgnoreCase));
 
     /// <summary>Reports browser and page liveness owned by this WPF process.</summary>
     public static (bool ControllerInitialized, bool BrowserProcessConnected, int ContextCount, int PageCount, int OwnedBrowserProcessCount, int OwnedBrowserWindowCount, string? CurrentPageUrl) GetRuntimeStatus()
@@ -47,9 +53,28 @@ public class PlaywrightUtil : IDisposable
 
     private static (int ProcessCount, int WindowCount) GetOwnedBrowserProcessStatus()
     {
-        if (!OperatingSystem.IsWindows()) return (0, 0);
+        var owned = GetOwnedBrowserWindows();
+        return (owned.ProcessCount, owned.Windows.Length);
+    }
+
+    /// <summary>只激活由当前 WPF 进程启动的浏览器窗口。</summary>
+    public static bool TryShowOwnedBrowserWindow()
+    {
+        var windows = GetOwnedBrowserWindows().Windows;
+        if (windows.Length == 0) return false;
+        foreach (var window in windows)
+        {
+            if (IsIconic(window)) ShowWindowAsync(window, 9); // SW_RESTORE
+            if (SetForegroundWindow(window)) break;
+        }
+        return true;
+    }
+
+    private static (int ProcessCount, IntPtr[] Windows) GetOwnedBrowserWindows()
+    {
+        if (!OperatingSystem.IsWindows()) return (0, []);
         var snapshot = CreateToolhelp32Snapshot(0x00000002, 0);
-        if (snapshot == new IntPtr(-1)) return (0, 0);
+        if (snapshot == new IntPtr(-1)) return (0, []);
         try
         {
             var parents = new Dictionary<int, int>();
@@ -81,20 +106,20 @@ public class PlaywrightUtil : IDisposable
                     }
                     catch { return false; }
                 }).ToArray();
-            var windows = browserPids.Count(pid =>
+            var windows = browserPids.Select(pid =>
             {
                 try
                 {
                     using var process = Process.GetProcessById(pid);
-                    return !process.HasExited && process.MainWindowHandle != IntPtr.Zero;
+                    return process.HasExited ? IntPtr.Zero : process.MainWindowHandle;
                 }
-                catch { return false; }
-            });
+                catch { return IntPtr.Zero; }
+            }).Where(handle => handle != IntPtr.Zero).ToArray();
             return (browserPids.Length, windows);
         }
         catch
         {
-            return (0, 0);
+            return (0, []);
         }
         finally { CloseHandle(snapshot); }
     }
@@ -125,6 +150,15 @@ public class PlaywrightUtil : IDisposable
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool CloseHandle(IntPtr handle);
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsIconic(IntPtr handle);
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ShowWindowAsync(IntPtr handle, int command);
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetForegroundWindow(IntPtr handle);
 
     /// <summary>
     /// 初始化Playwright
@@ -148,9 +182,8 @@ public class PlaywrightUtil : IDisposable
         {
             if (_page == null || _page.IsClosed)
             {
-                _context = await _browser.NewContextAsync().ConfigureAwait(false);
+                _context = await _browser.NewContextAsync(new() { ViewportSize = ViewportSize.NoViewport }).ConfigureAwait(false);
                 _page = await _context.NewPageAsync().ConfigureAwait(false);
-                await _page.SetViewportSizeAsync(1920, 1080).ConfigureAwait(false);
             }
             return;
         }
@@ -173,7 +206,8 @@ public class PlaywrightUtil : IDisposable
                 Headless = false,
                 // Use the Chromium revision pinned to Microsoft.Playwright. Mixing the
                 // latest installed Chrome with Playwright produced BOSS about:blank redirects.
-                Channel = null
+                Channel = null,
+                Args= new[]{"--disable-blink-features=AutomationControlled" }
             };
 
 
@@ -181,14 +215,12 @@ public class PlaywrightUtil : IDisposable
             stage = "启动 Chromium 浏览器";
             _browser = await _playwright.Chromium.LaunchAsync(launchOptions).ConfigureAwait(false);
 
-            // 创建BrowserContext
-            _context = await _browser.NewContextAsync().ConfigureAwait(false);
+            // 让网页视口随实际窗口变化，支持缩放和最大化。
+            _context = await _browser.NewContextAsync(new() { ViewportSize = ViewportSize.NoViewport }).ConfigureAwait(false);
 
             // 创建页面
             _page = await _context.NewPageAsync().ConfigureAwait(false);
 
-            // 设置视口大小
-            await _page.SetViewportSizeAsync(1920, 1080).ConfigureAwait(false);
 
             _initialized = true;
             _logger?.LogInformation("Playwright初始化成功");
@@ -325,7 +357,6 @@ public class PlaywrightUtil : IDisposable
         // 不会因为用户切换平台而把另一个站点误判为登录成功。
         var page = await _context!.NewPageAsync().ConfigureAwait(false);
         _page = page;
-        await page.SetViewportSizeAsync(1920, 1080).ConfigureAwait(false);
         AttachContextDiagnostics(page.Context, diagnosticLog);
         AttachPageDiagnostics(page, diagnosticLog);
         
@@ -471,6 +502,10 @@ public class PlaywrightUtil : IDisposable
                   uri.Host.EndsWith("." + expectedHost, StringComparison.OrdinalIgnoreCase)))
                 return false;
 
+            if (expectedHost.Equals("yupao.com", StringComparison.OrdinalIgnoreCase) &&
+                await JobsManage.Platforms.YupaoPlatform.RequiresLoginAsync(page, uri).ConfigureAwait(false))
+                return false;
+
             // 只接受平台页面上明确的登录后元素；仅凭 URL 离开登录页会把公开首页误判为已登录。
             var indicators = page.Locator(authenticatedIndicatorSelector);
             var count = await indicators.CountAsync().ConfigureAwait(false);
@@ -506,6 +541,7 @@ public class PlaywrightUtil : IDisposable
                     await accountMenu.First.IsVisibleAsync().ConfigureAwait(false))
                     return true;
             }
+
             return false;
         }
         catch (Exception ex)
@@ -530,6 +566,8 @@ public class PlaywrightUtil : IDisposable
         while (!isLoggedIn && (DateTime.Now - startTime).TotalMilliseconds < timeoutMs)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (page.IsClosed || _browser?.IsConnected != true)
+                return false;
             if (_page != page)
             {
                 _logger?.LogWarning("当前登录标签页已被另一个平台替换，结束旧平台的登录等待，不保存Cookie: {Host}", expectedHost);
