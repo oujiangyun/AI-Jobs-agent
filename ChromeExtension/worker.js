@@ -19,6 +19,8 @@ const platforms = {
     name: "BOSS 直聘",
     isChatPath: path => path === "/web/geek/chat" || path.startsWith("/web/geek/chat/"),
     sameTabChat: true,
+    // BOSS 搜索列表右侧自带职位详情，不新开标签页：先选中卡片，再读右侧面板。
+    inlineDetail: true,
     inspect: inspectBossPage
   }
 };
@@ -102,11 +104,13 @@ async function execute(platform, session, command) {
   const detail = command.operation === "detail";
   if (!detail && command.operation !== "search") throw Error();
   if (detail && (!command.url.startsWith(platform.home) || !platform.jobPath.test(new URL(command.url).pathname))) throw Error();
-  let tab = detail ? await chrome.tabs.create({ url: command.url, active: false }) : await chrome.tabs.get(session.tabId);
+  let tab;
+  if (!detail || platform.inlineDetail) tab = await chrome.tabs.get(session.tabId);
+  else tab = await chrome.tabs.create({ url: command.url, active: false });
   try {
     return await readPage(platform, session, command, tab, detail);
   } finally {
-    if (detail && command.temporary) {
+    if (detail && command.temporary && !platform.inlineDetail) {
       const current = await chrome.tabs.get(tab.id).catch(() => null);
       if (current && !current.active && current.url === command.url) await chrome.tabs.remove(tab.id);
     }
@@ -209,6 +213,18 @@ async function readPage(platform, session, command, tab, detail) {
     if (start.message) return start;
     baseline = start.baseline;
   }
+  // 内嵌详情（BOSS）：先在当前列表页选中目标卡片，等右侧面板渲染出该岗位。
+  if (detail && platform.inlineDetail) {
+    for (let i = 0; i < 12; i++) {
+      const current = await chrome.tabs.get(target);
+      if (current.status !== "complete") { await pause(300); continue; }
+      let selected;
+      try { selected = await inspect("selectCard"); } catch { selected = undefined; }
+      if (selected?.message) return selected;
+      if (selected?.ok) break;
+      await pause(450);
+    }
+  }
   const deadline = Date.now() + 15000;
   while (Date.now() < deadline) {
     await pause(350);
@@ -221,7 +237,9 @@ async function readPage(platform, session, command, tab, detail) {
       // 搜索后页面可能仍在切换。
     }
   }
-  return { ok: false, message: detail ? "未找到可核对的职位详情，请查看新标签页。" : "未核实搜索结果，请检查关键词、城市和岗位列表。" };
+  return { ok: false, message: detail
+    ? platform.inlineDetail ? "未在搜索列表右侧核实到该岗位详情，请重新选中对应岗位卡片。" : "未找到可核对的职位详情，请查看新标签页。"
+    : "未核实搜索结果，请检查关键词、城市和岗位列表。" };
 }
 
 function inspectYupaoPage(mode, command, baseline) {
@@ -509,27 +527,44 @@ function inspectBossPage(mode, command, baseline) {
     return { ok: true, surface: "chat", actions: [app.chatSend], receipt };
   };
 
+  // 列表页右侧详情面板：找到同时包含目标岗位标题和 JD 的容器。
+  const panelRootFor = titleText => {
+    if (!titleText) return null;
+    for (const node of find(document, detail.description)) {
+      let parent = node;
+      while (parent && parent !== document.body) {
+        if (find(parent, detail.title).map(text).includes(titleText)) return parent;
+        parent = parent.parentElement;
+      }
+    }
+    return null;
+  };
+
   const detailCore = kind => {
-    const titles = find(document, detail.title).map(text).filter(s => s && s.length <= 100);
+    // 岗位详情页直接读整页；列表页只读右侧属于目标岗位的面板。
+    const inline = !jobPage;
+    const root = inline ? panelRootFor(globalThis.bossTarget || "") : document;
+    if (!root) return {};
+    const titles = find(root, detail.title).map(text).filter(s => s && s.length <= 100);
     const title = titles[0] || "";
-    const description = [...new Set(find(document, detail.description).map(text).filter(Boolean))].join("\n").trim();
-    const companies = find(document, detail.company).map(text)
+    const description = [...new Set(find(root, detail.description).map(text).filter(Boolean))].join("\n").trim();
+    const companies = find(root, detail.company).map(text)
       .filter(s => s && !/^(公司|公司简介|公司介绍|查看更多公司)$/.test(s));
     const company = companies[0] || "";
-    const bodyLines = linesOf(document.body);
+    const bodyLines = linesOf(root === document ? document.body : root);
     const field = label => {
       const line = bodyLines.find(value => value.startsWith(label));
       return line?.slice(label.length).replace(/^[：:\s]+/, "") || "";
     };
-    const locationText = text(find(document, detail.location)[0]) || field(detail.locationLabel) ||
+    const locationText = text(find(root, detail.location)[0]) || field(detail.locationLabel) ||
       bodyLines.find(line => /^[\u4e00-\u9fa5]{2,8}[·•](?:[^\s]+区|[^\s]+县)$/.test(line)) || "";
-    const salary = text(find(document, detail.salary)[0]) || field(detail.salaryLabel) ||
+    const salary = text(find(root, detail.salary)[0]) || field(detail.salaryLabel) ||
       bodyLines.slice(0, 40).find(line => /^\d+(?:\.\d+)?[-~]\d+(?:\.\d+)?[Kk元]/.test(line)) || "";
     const labels = [...app.resume, ...app.greeting];
-    const actions = [...new Set(find(document, app.controls).filter(el => labels.includes(text(el))).map(text))];
+    const actions = [...new Set(find(root, app.controls).filter(el => labels.includes(text(el))).map(text))];
     if (kind === "detail")
       return title && description ? { ok: true, title, description, company, location: locationText, salary, actions,
-        url: location.origin + location.pathname } : {};
+        url: inline ? command.url : location.origin + location.pathname } : {};
     if (!command.title || title !== command.title || !command.company || company !== command.company || !description)
       return stop("岗位、公司或 JD 无法核对，请重新读取并审核。");
     if (command.description && description !== command.description)
@@ -553,6 +588,20 @@ function inspectBossPage(mode, command, baseline) {
     return { ok: true, clicked: true };
   };
 
+  if (mode === "selectCard") {
+    if (jobPage) return { ok: true };
+    const panelTitle = () => find(document, detail.title).map(text).filter(s => s && s.length <= 100)[0] || "";
+    const links = find(document, search.links).filter(a => a.origin + a.pathname === command.url);
+    if (!links.length) return stop("请在 BOSS 直聘搜索结果页选中目标岗位卡片。");
+    const cardTitle = text(find(links[0], search.title)[0]) || text(links[0]).split("\n")[0] || "";
+    if (!cardTitle) return stop("未能核对岗位卡片标题。");
+    globalThis.bossTarget = cardTitle;
+    if (panelTitle() === cardTitle && find(document, detail.description).length) return { ok: true };
+    links[0].scrollIntoView({ block: "center" });
+    links[0].click();
+    // 右侧面板可能异步渲染，交给外层轮询继续核查。
+    return { ok: false, selected: true };
+  }
   if (mode === "detail") return detailCore("detail");
   if (mode === "startChat") {
     if (!jobPage) return stop("请切到本次审核的岗位。");

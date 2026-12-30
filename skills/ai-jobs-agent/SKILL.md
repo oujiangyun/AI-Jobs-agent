@@ -1,6 +1,6 @@
 ---
 name: ai-jobs-agent
-description: Use the local AI-Jobs-agent Windows app and CLI for job search, resume matching, application reviews and authorized submissions. 支持测试鱼泡直聘的 Chrome 扩展连接、JD 匹配、招呼语审核和发送回执，以及智联、51job 的投递流程。
+description: Use the local AI-Jobs-agent Windows app and CLI for job search, resume matching, application reviews and authorized submissions. 支持测试鱼泡直聘与 BOSS 直聘的 Chrome 扩展连接、JD 匹配、招呼语审核和发送回执，以及智联、51job 的投递流程。
 ---
 
 # AI Jobs Agent
@@ -27,9 +27,11 @@ $operations = @($caps.data.operations | Where-Object { $local.operations -contai
 
 Use only operations advertised by both the local CLI and the connected WPF build. In a project checkout, read AGENTS.md and AI-CLI-操作指南.md first.
 
-## 鱼泡直聘与测试任务
+## 鱼泡直聘、BOSS 直聘与测试任务
 
-鱼泡使用普通 Chrome 和 WPF。先读[鱼泡操作与测试](references/yupao.md)，按其中的流程处理 `sourceId=yupao`。测试默认止于搜索、JD 和匹配。用户明确要求测试审核时，才准备招呼语。用户亲自点击 WPF 的“确认免费聊并发送给 HR”后，软件会自动进入会话、填入并发送。AI 只读状态并说明步骤。鱼泡禁止调用 `application.submit` 或使用自主投递授权。
+鱼泡和 BOSS 直聘都使用普通 Chrome 和 WPF。鱼泡先读[鱼泡操作与测试](references/yupao.md)，按其中的流程处理 `sourceId=yupao`。测试默认止于搜索、JD 和匹配。用户明确要求测试审核时，才准备招呼语。用户亲自点击 WPF 的“确认免费聊并发送给 HR”后，软件会自动进入会话、填入并发送。AI 只读状态并说明步骤。鱼泡禁止调用 `application.submit` 或使用自主投递授权。
+
+BOSS 直聘（`sourceId=boss`）复用同一套扩展和审核窗。JD 直接在搜索结果页右侧的详情面板读取，不新开标签页：扩展会先选中列表里对应的岗位卡片，再核对面板中的职位链接、公司和 JD。只有用户确认发送招呼语时才会打开岗位页并点击“立即沟通”，会话中出现同文消息且输入框已清空才登记为“已发送”。页面规则见 `Job/BrowserSelectors/boss.json`，入口文案与回执状态与鱼泡不同，勿套用鱼泡的“免费聊”“已读/送达”。
 
 对任何平台，测试软件本身不授权实际投递、发消息或登记成功。报告已验证步骤、预期与实际差异、阻塞原因和未验证环节。
 

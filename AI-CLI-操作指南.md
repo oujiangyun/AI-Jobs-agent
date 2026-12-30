@@ -93,7 +93,7 @@ $cli = ".\resume-cli.cmd"
 - CLI 可使用 `application.decide` 准备审核，例如 `{"jobId":"yupao_...","decision":"apply","prepare":true,"action":"send_greeting","greeting":"我有 12 年以上软件产品研发和交付经验，独立开发过多 Agent 小说创作引擎，用 Python 和 FastAPI 串联大纲、章节生成和一致性检查，并加入结果校验与失败重试。这套经验可以用于贵团队的企业智能体工作流开发。"}`。智能体根据已核验的 JD 和用户授权的经历写一段给 HR 的岗位自我介绍。围绕一项核心任务，写清候选人做过的项目、本人贡献和可核实的结果，点明能承担的工作。避免套话、例行提问和虚构经历。示例须按实际经历改写。鱼泡的 application.decide（prepare=true）和 application.prepare 在 action=send_greeting 时均要求 greeting 为非空单行文字，最多 300 字。缺失或格式错误返回 INVALID_GREETING。成功时检查 data.draftReady=true。工作台可手动填写。用户在 WPF 核对、编辑招呼语，亲自点击“确认免费聊并发送给 HR”后，软件打开岗位、复核 JD、点击“免费聊”并在核实会话后填入和发送。该入口可能发出默认消息，发现已有发出消息时暂停。用户也可选择“手动处理：复制招呼语并打开岗位”，在对应会话核对并填入后亲自点击“确认发送给 HR”。
 - 发送前核对当前会话、公司、岗位、原标签页和输入框内容。明确的同文送达或已读状态会登记成功。超时或连接中断时，按 `application.status` 查询 `SUBMISSION_UNCERTAIN`，禁止重发。在工作台选中该岗位，点击“核对待确认的招呼语”，核实后登记。简历使用 `send_resume`，仍由用户手动发送并单独登记。
 - 审核窗的“核对当前鱼泡页面的入口和回执”只读连接扩展的 Chrome 窗口当前标签。岗位页核对链接、标题、公司和 JD，显示“免费聊”或“发送简历”等入口。会话页先核对公司和职位，检查是否有与草稿完全一致的消息及相邻的“已读”或“送达”。用户须核实该消息属于本次发送。历史附件简历提示仅供参考。核对结果不会触发发送或登记，`application.submit` 对鱼泡返回 `MANUAL_ACTION_REQUIRED`。
-- BOSS 直聘（`sourceId=boss`）复用同一套审核链路，差异是：搜索、详情和投递准备都通过 `BrowserSelectors/boss.json` 的规则在 Chrome 中读取，岗位详情只接受 `https://www.zhipin.com/job_detail/{id}.html`；岗位页入口为“立即沟通”，点击后同一标签页进入 `/web/geek/chat` 会话。扩展先核对会话里的职位卡片链接、公司和岗位，再填入招呼语并点击“发送”，只有同文消息出现在会话且输入框已清空时才登记为“已发送”。`application.submit` 同样返回 `MANUAL_ACTION_REQUIRED`。
+- BOSS 直聘（`sourceId=boss`）复用同一套审核链路，差异是：JD 直接读搜索结果页右侧的详情面板，不新开标签页，扩展会先在列表里选中对应的岗位卡片，再核对面板中的 `/job_detail/{id}.html` 链接、公司和 JD；拟发送时才打开该岗位页并点击“立即沟通”，进入 `/web/geek/chat` 会话。扩展先核对会话里的职位卡片链接、公司和岗位，再填入招呼语并点击“发送”，只有同文消息出现在会话且输入框已清空时才登记为“已发送”。`application.submit` 同样返回 `MANUAL_ACTION_REQUIRED`。
 
 ## 非平台来源：公开 ATS 发现
 
