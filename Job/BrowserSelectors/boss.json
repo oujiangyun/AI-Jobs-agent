@@ -6,17 +6,17 @@
     "input": "input[placeholder*='搜索职位'], input[placeholder*='搜索']",
     "button": "button, [role='button'], span, div",
     "links": "a[href*='/job_detail/']",
-    "title": "[class*='job-name'], .job-name",
-    "company": "[class*='company-name'], .company-name",
-    "location": "[class*='job-area'], .job-area",
-    "salary": "[class*='job-salary'], .job-salary"
+    "title": ".job-name",
+    "company": ".boss-name",
+    "location": ".company-location",
+    "salary": ".job-salary"
   },
   "detail": {
-    "title": "[class*='job-banner'] [class*='name'], .job-name, h1",
-    "description": ".job-sec-text, .job-detail-section .text, .job-detail-box p.desc",
-    "company": ".company-info [class*='company-name'], .sider-company [class*='company-name'], a[href*='/gongsi/']",
-    "location": "[class*='text-city'], [class*='job-location']",
-    "salary": "[class*='salary']",
+    "title": ".job-name",
+    "description": ".job-sec-text",
+    "company": ".boss-name",
+    "location": ".company-location",
+    "salary": ".job-salary",
     "locationLabel": "工作地址",
     "salaryLabel": "薪资范围"
   },
